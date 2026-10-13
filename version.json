@@ -1,1 +1,1 @@
-{"version":"2.13.605","build":"Deshacer sin conexion: defensa extra para no imprimir adhesivos de un envasado deshecho aunque la memoria este llena; si el envasado no se ubica en la cola no se revierte nada y se avisa."}
+{"version":"2.13.606","build":"Pickup: la lista ya no se reordena al escanear; el producto queda en su lugar marcado en verde y el siguiente sigue debajo."}

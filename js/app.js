@@ -12992,7 +12992,7 @@ const DespachoView = (() => {
     _renderExtrasSection();
     setTimeout(() => { try {
       const el = document.querySelector('#despPickupChecklistInline .pkck-card.is-activo');
-      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     } catch(_){} }, 90);
   }
   function _pkckWirePressHandlers(cont) {
@@ -13037,6 +13037,22 @@ const DespachoView = (() => {
       _ingRecBusy = false; _ingRecMap = _ingRecMap || {}; _ingRecTs = Date.now() - 240000;
     });
   }
+  // [2.13.606] ORDEN ESTABLE mientras se despacha (pedido del operador): antes la lista se re-ordenaba
+  // en CADA render (urgencia recalculada con lo pendiente + completos al fondo) → al escanear el item
+  // de la posición 20 saltaba hacia abajo y, al completarlo, se iba con los despachados; para seguir
+  // con el 21 había que volver a buscarlo. Ahora el orden se fija la PRIMERA vez que se ve cada item
+  // (por pickup y por superficie/modo): el item escaneado queda EN SU SITIO, sombreado como completo,
+  // y el siguiente sigue justo debajo. Items nuevos (lista que creció) se agregan al final.
+  const _pkckOrdenes = {};   // ctx → { id, pos: Map(skuBase → índice) }
+  function _pkckOrdenEstable(lista, ctx, cmp) {
+    const id = String((_pickupActivo && _pickupActivo.idPickup) || '');
+    let o = _pkckOrdenes[ctx];
+    if (!o || o.id !== id) o = _pkckOrdenes[ctx] = { id, pos: new Map() };
+    const nuevos = lista.filter(it => !o.pos.has(String(it.skuBase)));
+    if (nuevos.length) nuevos.slice().sort(cmp).forEach(it => o.pos.set(String(it.skuBase), o.pos.size));
+    return lista.slice().sort((a, b) => o.pos.get(String(a.skuBase)) - o.pos.get(String(b.skuBase)));
+  }
+
   function _renderPickupChecklistInline() {
     const cont = document.getElementById('despPickupChecklistInline');
     if (!cont) return;
@@ -13124,7 +13140,7 @@ const DespachoView = (() => {
     })();
 
     // Orden: pendientes primero POR URGENCIA (rojo arriba), completados al final
-    const sorted = items.slice().sort((a, b) => {
+    const sorted = _pkckOrdenEstable(items, 'inline', (a, b) => {
       const aP = (parseFloat(a.despachado)||0) < (parseFloat(a.solicitado)||0) ? 0 : 1;
       const bP = (parseFloat(b.despachado)||0) < (parseFloat(b.solicitado)||0) ? 0 : 1;
       if (aP !== bP) return aP - bP;
@@ -13344,7 +13360,7 @@ const DespachoView = (() => {
     // Llevar la tarjeta activa a la vista — el operador no debe bajar toda la lista.
     setTimeout(() => { try {
       const el = document.querySelector('#despPickupChecklistInline .pkck-card.is-activo');
-      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     } catch(_){} }, 90);
   }
   function pkckExtraMas(cb) {
@@ -15533,6 +15549,7 @@ const DespachoView = (() => {
   }
   function pickupSetSort(modo) {
     _pickupSort = modo || 'pendientes';
+    delete _pkckOrdenes['sheet:' + _pickupSort];   // [2.13.606] tocar el modo = re-ordenar a pedido
     _updatePickupSortButtons();
     _renderPickupChecklistInSheet();
   }
@@ -16275,12 +16292,8 @@ const DespachoView = (() => {
 
     // Filtrar por búsqueda + ordenar
     const q = _pickupSearch.trim().toLowerCase();
-    let filtered = despachables.filter(it => {
-      if (!q) return true;
-      return String(it.nombre || '').toLowerCase().includes(q) ||
-             String(it.skuBase || '').toLowerCase().includes(q);
-    });
-    filtered = filtered.slice().sort((a, b) => {
+    // [2.13.606] orden estable sobre TODOS los despachables (la búsqueda solo filtra, no reordena).
+    let filtered = _pkckOrdenEstable(despachables, 'sheet:' + _pickupSort, (a, b) => {
       if (_pickupSort === 'az') return String(a.nombre).localeCompare(String(b.nombre));
       if (_pickupSort === 'zona') {
         const za = String((productos.find(p => String(p.idProducto) === String(a.skuBase)) || {}).zona || 'zzz');
@@ -16293,6 +16306,10 @@ const DespachoView = (() => {
       const bPend = (parseFloat(b.despachado)||0) < (parseFloat(b.solicitado)||0) ? 0 : 1;
       if (aPend !== bPend) return aPend - bPend;
       return String(a.nombre).localeCompare(String(b.nombre));
+    }).filter(it => {
+      if (!q) return true;
+      return String(it.nombre || '').toLowerCase().includes(q) ||
+             String(it.skuBase || '').toLowerCase().includes(q);
     });
 
     cont.innerHTML = filtered.map(it => {
@@ -16886,6 +16903,7 @@ const DespachoView = (() => {
       // Setear pickup activo INMEDIATAMENTE (optimista) — el operador ve resultado al toque
       const yaActivo = _pickupActivo && String(_pickupActivo.idPickup) === String(p.idPickup);
       if (!yaActivo) {
+        for (const k in _pkckOrdenes) delete _pkckOrdenes[k];   // [2.13.606 · QA] tomar = orden nuevo por urgencia
         _pickupActivo = {
           ...p,
           atendidoPor: usuario,
