@@ -1,1 +1,1 @@
-{"version":"2.13.608","build":"Almacenamiento mas seguro: si el navegador se llena se liberan cachés ajenos regenerables antes de tocar tu trabajo, y si algo critico no se puede guardar aparece un aviso rojo."}
+{"version":"2.13.609","build":"Almacenamiento: catálogos y fotos pendientes pasan a la base interna del navegador (IndexedDB); localStorage queda libre para sesión y cola. Sin cambios de uso."}
