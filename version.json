@@ -1,1 +1,1 @@
-{"version":"2.13.606","build":"Pickup: la lista ya no se reordena al escanear; el producto queda en su lugar marcado en verde y el siguiente sigue debajo."}
+{"version":"2.13.607","build":"Carga mas liviana: el refresco automatico solo baja lo que la vista necesita y cambio, el catalogo se actualiza por cambios y no se borra al actualizar la app, reintentos con espera creciente."}
