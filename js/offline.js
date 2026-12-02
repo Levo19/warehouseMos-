@@ -229,8 +229,11 @@ const OfflineManager = (() => {
   // escritura crítica fallaba. Esto borra SOLO cachés ajenos regenerables (se re-descargan solos); jamás
   // sesión, caja, colas, borradores ni claves desconocidas. Devuelve bytes (aprox.) liberados.
   const _AJENOS_EXACTOS = ['MOS_CAT_CACHE','mos_prov_prods_cache','mos_ops_det_cache_v1','mos_pn_cache','mos_promo_cache',
-    'mos_rotacion_cache_v1','mos_rotz_cache_v1','mosexpress_stock_zonas','mosexpress_db','mosexpress_meta_zona_cache','mosexpress_clima_v1'];
-  const _AJENOS_PREFIJOS = ['mos_alm_','mos_fin_','mos_liq_','mos_liq2_','mos_cfg_'];
+    'mos_rotacion_cache_v1','mos_rotz_cache_v1','mosexpress_stock_zonas','mosexpress_db','mosexpress_meta_zona_cache','mosexpress_clima_v1',
+    // [QA] exactas: mos_liq_seleccion / mos_liq_filtro_personas son trabajo del usuario de MOS, NO se tocan
+    'mos_liq_pendientes','mos_liq2_pendientes','mos_liq2_pagadas'];
+  // Solo cachés por día/almacén/config que MOS regenera solo (mos_alm_*, mos_cfg_*, mos_fin_{pl,rango,resum,evals}_<fecha>)
+  const _AJENOS_PREFIJOS = ['mos_alm_','mos_cfg_','mos_fin_pl_','mos_fin_rango_','mos_fin_resum_','mos_fin_evals_'];
   function _liberarAjenosRegenerables() {
     let bytes = 0;
     try {
@@ -248,65 +251,100 @@ const OfflineManager = (() => {
   // Claves cuyo contenido es trabajo del operador que no se puede perder.
   function _esClaveCritica(k) { return /^(wh_queue|wh_sesion|wh_lista_sombra|wh_despacho_.*)$/.test(k); }
 
-  // Banner ROJO persistente (no toast) mientras haya escrituras críticas sin guardar; reintenta cada 30 s.
-  const _pendCrit = new Map();   // key → último valor serializado que NO entró
+  // [QA H1] Escrituras críticas que NO entraron: key → { raw, v }. `v` = versión de la clave cuando se intentó;
+  // cada escritura o borrado posterior (quitarSeguro / guardar / escrituraSegura) sube la versión y limpia el
+  // pendiente, así el reintento NUNCA pisa un valor más nuevo ni resucita algo que se borró a propósito.
+  const _pendCrit = new Map();
+  const _verKey = new Map();
   let _pendTimer = null;
-  function _bannerNoGuardado(mostrar) {
-    if (typeof document === 'undefined') return;
-    let el = document.getElementById('wh-banner-nosave');
-    if (!mostrar) { if (el) el.remove(); return; }
-    if (el) return;
-    const montar = () => {
-      if (document.getElementById('wh-banner-nosave') || !document.body) return;
-      el = document.createElement('div');
-      el.id = 'wh-banner-nosave';
-      el.setAttribute('role', 'alert');
-      el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#c62828;color:#fff;font:700 14px/1.3 system-ui,sans-serif;padding:10px 12px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.4)';
-      el.textContent = '⚠ Operaciones sin guardar: no cierres WH, avisa al administrador';
-      document.body.appendChild(el);
-    };
-    if (document.body) montar(); else document.addEventListener('DOMContentLoaded', montar, { once: true });
-  }
-  // Orden: TIER1 propio → ajenos regenerables → reintento → TIER2. Devuelve true si entró.
-  function _escrituraConDesalojo(key, raw) {
-    const probar = () => { try { localStorage.setItem(key, raw); return true; } catch (_) { return false; } };
-    if (probar()) return true;
-    for (const k of _STORAGE_TIER1) {
-      if (k === key) continue;
-      try { localStorage.removeItem(k); if (typeof _invalidarParseCache === 'function') _invalidarParseCache(k); } catch (_) {}
-      if (probar()) return true;
-    }
-    _liberarAjenosRegenerables();
-    if (probar()) return true;
-    for (const k of _STORAGE_TIER2) {
-      if (k === key) continue;
-      try { localStorage.removeItem(k); if (typeof _invalidarParseCache === 'function') _invalidarParseCache(k); } catch (_) {}
-      if (probar()) return true;
-    }
-    return false;
-  }
-  function _reintentarPendientes() {
-    for (const [k, raw] of Array.from(_pendCrit.entries())) {
-      if (_escrituraConDesalojo(k, raw)) _pendCrit.delete(k);
-    }
+  let _bannerHandler = null;
+  function _nuevaVersion(k) { const v = (_verKey.get(k) || 0) + 1; _verKey.set(k, v); return v; }
+  function _limpiarPend(k) {
+    if (!_pendCrit.delete(k)) return;
     if (!_pendCrit.size) {
       if (_pendTimer) { clearInterval(_pendTimer); _pendTimer = null; }
       _bannerNoGuardado(false);
     }
   }
-  function _marcarNoGuardado(key, raw) {
-    _pendCrit.set(key, raw);
+  // Único punto de "escritura exitosa": cierra cualquier pendiente de esa clave.
+  function _okEscrito(k) { _limpiarPend(k); }
+  function _bannerNoGuardado(mostrar) {
+    if (typeof document === 'undefined') return;
+    const el = document.getElementById('wh-banner-nosave');
+    if (!mostrar) {
+      if (el) el.remove();
+      if (_bannerHandler) { document.removeEventListener('DOMContentLoaded', _bannerHandler); _bannerHandler = null; }
+      return;
+    }
+    if (el || _bannerHandler) return;
+    const montar = () => {
+      _bannerHandler = null;
+      if (!_pendCrit.size || document.getElementById('wh-banner-nosave') || !document.body) return;
+      const b = document.createElement('div');
+      b.id = 'wh-banner-nosave';
+      b.setAttribute('role', 'alert');
+      // pointer-events:none → nunca tapa botones de la cabecera
+      b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;pointer-events:none;background:#c62828;color:#fff;font:700 14px/1.3 system-ui,sans-serif;padding:10px 12px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.4)';
+      b.textContent = '⚠ Operaciones sin guardar: no cierres WH, avisa al administrador';
+      document.body.appendChild(b);
+    };
+    if (document.body) montar(); else { _bannerHandler = montar; document.addEventListener('DOMContentLoaded', montar, { once: true }); }
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', (e) => {
+      if (_pendCrit.size) { e.preventDefault(); e.returnValue = ''; return ''; }
+    });
+  }
+  const _limpiarCacheParseo = (k) => { try { if (typeof _invalidarParseCache === 'function') _invalidarParseCache(k); } catch (_) {} };
+  // Desalojo para claves críticas. Orden: ajenos regenerables → TIER1 propio → (solo si allowT2) TIER2.
+  // Claves NO críticas (cosméticas): se detiene tras ajenos. Devuelve true si entró.
+  function _escrituraConDesalojo(key, raw, allowT2) {
+    const probar = () => { try { localStorage.setItem(key, raw); return true; } catch (_) { return false; } };
+    if (probar()) return true;
+    _liberarAjenosRegenerables();
+    if (probar()) return true;
+    if (!_esClaveCritica(key)) return false;
+    for (const k of _STORAGE_TIER1) {
+      if (k === key) continue;
+      try { localStorage.removeItem(k); _limpiarCacheParseo(k); } catch (_) {}
+      if (probar()) return true;
+    }
+    if (!allowT2) return false;
+    for (const k of _STORAGE_TIER2) {
+      if (k === key) continue;
+      try { localStorage.removeItem(k); _limpiarCacheParseo(k); } catch (_) {}
+      if (probar()) return true;
+    }
+    return false;
+  }
+  // Reintento 30 s: solo setItem directo + ajenos (jamás TIER1/TIER2 en bucle) y solo si nadie escribió después.
+  function _reintentarPendientes() {
+    for (const [k, p] of Array.from(_pendCrit.entries())) {
+      if (p.v !== _verKey.get(k)) { _limpiarPend(k); continue; }
+      let ok = false;
+      try { localStorage.setItem(k, p.raw); ok = true; } catch (_) {}
+      if (!ok) { _liberarAjenosRegenerables(); try { localStorage.setItem(k, p.raw); ok = true; } catch (_) {} }
+      if (ok) _okEscrito(k);
+    }
+  }
+  function _marcarNoGuardado(key, raw, v) {
+    _pendCrit.set(key, { raw, v });
     _bannerNoGuardado(true);
     if (!_pendTimer) _pendTimer = setInterval(_reintentarPendientes, 30000);
   }
-  // Escritura segura para claves críticas fuera de guardar() (app.js). Nunca lanza.
+  // Escritura segura (app.js). Nunca lanza. Misma ruta para guardar críticos fuera de guardar().
   function escrituraSegura(key, raw) {
-    if (_escrituraConDesalojo(key, raw)) {
-      if (_pendCrit.delete(key) && !_pendCrit.size) _reintentarPendientes();
-      return true;
-    }
-    if (_esClaveCritica(key)) _marcarNoGuardado(key, raw);
+    const v = _nuevaVersion(key);
+    if (_escrituraConDesalojo(key, raw, true)) { _okEscrito(key); return true; }
+    if (_esClaveCritica(key)) _marcarNoGuardado(key, raw, v);
     return false;
+  }
+  // removeItem que además cancela cualquier reintento pendiente de esa clave (evita que reviva).
+  function quitarSeguro(key) {
+    _nuevaVersion(key);
+    _limpiarPend(key);
+    try { localStorage.removeItem(key); } catch (_) {}
+    _limpiarCacheParseo(key);
   }
 
   function guardar(key, data) {
@@ -317,7 +355,8 @@ const OfflineManager = (() => {
     // [2.13.596] Respaldo en memoria: si el storage está lleno (origen levo19.github.io compartido con
     // MOS/ME) el cleanup desaloja caches TIER1 entre sí y wh_guias quedaba vacío → "no cargan las guías".
     _memFallback.set(key, data);
-    try { localStorage.setItem(key, _serializar({ data, ts: Date.now() })); if (_pendCrit.size && _pendCrit.delete(key) && !_pendCrit.size) _reintentarPendientes(); }
+    const _vGuardar = _nuevaVersion(key);
+    try { localStorage.setItem(key, _serializar({ data, ts: Date.now() })); _okEscrito(key); }
     catch(e) {
       // [v2.13.98 BUG CRITICO FIX] Cleanup en 2 fases preserva trabajo en progreso.
       //
@@ -382,6 +421,7 @@ const OfflineManager = (() => {
         const _intentarGuardar = () => {
           try {
             localStorage.setItem(key, _payloadFinal);
+            _okEscrito(key);   // [QA H1] todo éxito cierra el pendiente de la clave
             return true;
           } catch(_) { return false; }
         };
@@ -393,6 +433,12 @@ const OfflineManager = (() => {
             .sort((a, b) => a.ts - b.ts);  // más viejo primero
         };
 
+        // [2.13.608] Fase 0: cachés AJENOS regenerables (MOS/ME, mismo origen) PRIMERO: el catálogo de WH sirve sin red
+        _liberarAjenosRegenerables();
+        if (_intentarGuardar()) {
+          console.log('[Offline] ✓ guardado tras liberar cachés ajenos:', key);
+          return;
+        }
         // Fase 1: TIER1 por edad
         let liberadosT1 = 0;
         const candidatosT1 = _ordenarPorEdad(TIER1);
@@ -410,12 +456,6 @@ const OfflineManager = (() => {
             console.log('[Offline] ✓ guardado tras liberar ' + liberadosT1 + ' TIER1 viejos:', key);
             return;
           }
-        }
-        // [2.13.608] Fase 1b: cachés AJENOS regenerables (MOS/ME, mismo origen) ANTES de tocar TIER2
-        _liberarAjenosRegenerables();
-        if (_intentarGuardar()) {
-          console.log('[Offline] ✓ guardado tras liberar cachés ajenos:', key);
-          return;
         }
         // Fase 2: TIER2 por edad (último recurso)
         console.warn('[Offline] TIER1 insuficiente · borrando TIER2 (trabajo del usuario en riesgo)');
@@ -435,7 +475,7 @@ const OfflineManager = (() => {
         // Nada funcionó
         console.warn('[Offline] localStorage IMPOSIBLE · omitido:', key);
         // [2.13.608] Clave crítica: banner rojo persistente + reintento cada 30 s (el dato sigue en _memFallback)
-        if (_esClaveCritica(key)) _marcarNoGuardado(key, _payloadFinal);
+        if (_esClaveCritica(key)) _marcarNoGuardado(key, _payloadFinal, _vGuardar);
         if (typeof window !== 'undefined' && !window._whStorageWarned) {
           window._whStorageWarned = true;
           setTimeout(() => {
@@ -1811,7 +1851,7 @@ const OfflineManager = (() => {
 
   return {
     precargar, sincronizar, encolar, getQueue,
-    _liberarAjenosRegenerables, escrituraSegura,
+    _liberarAjenosRegenerables, escrituraSegura, quitarSeguro,
     validarPinLocal, onStatusChange,
     _guardarPersonalConPin,
     getPersonalCache, getProductosCache, getEquivalenciasCache,
