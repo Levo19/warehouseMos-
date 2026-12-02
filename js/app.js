@@ -1491,6 +1491,9 @@ function _renderCarrusel() {
 // ════════════════════════════════════════════════
 // SESSION — Login, bloqueo, cierre de turno
 // ════════════════════════════════════════════════
+// [QA H1] removeItem que cancela reintentos pendientes de esa clave (nada revive tras un borrado a propósito).
+function _quitarLS(k) { try { if (typeof OfflineManager !== 'undefined' && OfflineManager.quitarSeguro) OfflineManager.quitarSeguro(k); else localStorage.removeItem(k); } catch (_) {} }
+
 const Session = (() => {
   let pinBuffer = '';
   let lockPinBuffer = '';
@@ -2481,6 +2484,7 @@ const Session = (() => {
       fechaGuardado: new Date().toISOString()
     });
     try {
+      if (typeof OfflineManager !== 'undefined' && OfflineManager.escrituraSegura && OfflineManager.escrituraSegura('wh_sesion', payload)) return;
       localStorage.setItem('wh_sesion', payload);
     } catch(e) {
       if (e.name === 'QuotaExceededError' || /quota/i.test(e.message)) {
@@ -2510,7 +2514,7 @@ const Session = (() => {
   }
 
   function _limpiarSesion() {
-    localStorage.removeItem('wh_sesion');
+    _quitarLS('wh_sesion');
     if (typeof BloqueoRemoto !== 'undefined') BloqueoRemoto.detener();
   }
 
@@ -12812,17 +12816,18 @@ const DespachoView = (() => {
                             'wh_ubicaciones','wh_equivalencias','wh_zonas','wh_impresoras','wh_pn','wh_config','wh_guias'];
   let _lsAvisoLleno = 0;   // [2.13.599] ts del último aviso: se re-arma a los 3 min (antes: uno por carga)
   function _lsSetSeguro(key, valor) {
-    try { localStorage.setItem(key, valor); return true; } catch (e) {
-      // [2.13.608] TIER1 propio → ajenos regenerables (MOS/ME) → reintento → TIER2; si la clave es crítica y no
-      // entra: banner rojo persistente + reintento cada 30 s (en OfflineManager.escrituraSegura).
-      try { if (typeof OfflineManager !== 'undefined' && OfflineManager.escrituraSegura && OfflineManager.escrituraSegura(key, valor)) return true; } catch (_) {}
-      console.warn('[WH] storage lleno · no se pudo guardar', key, (e && e.name) || e);
-      if (Date.now() - _lsAvisoLleno > 180000) {
-        _lsAvisoLleno = Date.now();
-        try { toast('⚠ Sin espacio en el navegador · tu avance sigue en pantalla pero NO se guardará si cierras la app. Termina esta guía y recarga WH.', 'error', 12000); } catch (_) {}
-      }
-      return false;
+    // [QA H1] Toda escritura pasa por OfflineManager.escrituraSegura: versiona la clave, cierra pendientes viejos y
+    // desaloja ajenos regenerables → TIER1 → TIER2 (solo claves críticas; las cosméticas paran en ajenos).
+    try {
+      if (typeof OfflineManager !== 'undefined' && OfflineManager.escrituraSegura) { if (OfflineManager.escrituraSegura(key, valor)) return true; }
+      else { localStorage.setItem(key, valor); return true; }
+    } catch (_) {}
+    console.warn('[WH] storage lleno · no se pudo guardar', key);
+    if (Date.now() - _lsAvisoLleno > 180000) {
+      _lsAvisoLleno = Date.now();
+      try { toast('⚠ Sin espacio en el navegador · tu avance sigue en pantalla pero NO se guardará si cierras la app. Termina esta guía y recarga WH.', 'error', 12000); } catch (_) {}
     }
+    return false;
   }
   function _saveCart() { _lsSetSeguro(CART_KEY, JSON.stringify(_cart)); }
   function _loadCart() {
@@ -12837,19 +12842,19 @@ const DespachoView = (() => {
       _pickupActivo.tsGuardado = Date.now();
       _lsSetSeguro(PICKUP_KEY, JSON.stringify(_pickupActivo));
     }
-    else               localStorage.removeItem(PICKUP_KEY);
+    else               _quitarLS(PICKUP_KEY);
   }
   function _loadPickup() {
     try { return JSON.parse(localStorage.getItem(PICKUP_KEY) || 'null'); } catch { return null; }
   }
-  function _clearPickup() { localStorage.removeItem(PICKUP_KEY); }
+  function _clearPickup() { _quitarLS(PICKUP_KEY); }
   function _saveZona(id) { if (id) _lsSetSeguro(ZONA_KEY, id); }
   function _loadZona()   { return localStorage.getItem(ZONA_KEY) || ''; }
   function _saveHist(entry) {
     try {
       const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]');
       h.unshift(entry);
-      localStorage.setItem(HIST_KEY, JSON.stringify(h.slice(0, 5)));
+      _lsSetSeguro(HIST_KEY, JSON.stringify(h.slice(0, 5)));
     } catch {}
   }
   function _loadHist() {
@@ -17308,7 +17313,7 @@ const DespachoView = (() => {
 
   function _lsSave() {
     if (_listaSombra) _lsSetSeguro(LS_KEY, JSON.stringify(_listaSombra));
-    else              localStorage.removeItem(LS_KEY);
+    else              _quitarLS(LS_KEY);
   }
   function _lsLoad() {
     try { return JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch { return null; }
@@ -25071,7 +25076,7 @@ const Welcome = (() => {
                                         motivo: horaActual >= cierreH ? 'despues_cierre' : 'antes_apertura' });
       try { SoundFX.closeAlarm(); } catch(e) {}
       // Cerrar sesión local
-      try { localStorage.removeItem('wh_sesion'); } catch(e) {}
+      try { _quitarLS('wh_sesion'); } catch(e) {}
       if (_cierreInterval) { clearInterval(_cierreInterval); _cierreInterval = null; }
       return;
     }
