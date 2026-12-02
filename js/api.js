@@ -268,7 +268,7 @@ const API = (() => {
       // [400-loop fix] 4xx (≠429) = rechazo DEFINITIVO (RLS, mime no permitido, path inválido, payload).
       // Marcamos `.permanente` → post()/cola lo DESCARTAN (no loop infinito). 429 y 5xx/red = transitorio.
       const err = new Error('storage upload ' + bodyCode + (body && body.message ? ': ' + body.message : ''));
-      if (bodyCode >= 400 && bodyCode < 500 && bodyCode !== 429) err.permanente = true;
+      if (bodyCode >= 400 && bodyCode < 500 && bodyCode !== 429 && bodyCode !== 401 && bodyCode !== 403) err.permanente = true;   // [QA M2] 401/403 = token vencido: transitorio, reintenta con token nuevo
       throw err;
     }
     throw new Error('storage upload sin resultado');
@@ -495,7 +495,7 @@ const API = (() => {
       // 408 (timeout) y 429 (rate limit) son transitorios → NO se marcan permanentes.
       const e = new Error('rpc directo HTTP ' + res.status);
       e.status = res.status;
-      e.permanente = (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
+      e.permanente = (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 && res.status !== 401 && res.status !== 403);   // [QA M2] 401/403 transitorios
       throw e;
     }
     return res.json();

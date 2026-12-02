@@ -362,6 +362,14 @@ const OfflineManager = (() => {
     } catch (_) { return null; }
   }
   async function fotoBlobBorrar(localId) { try { await _idbDel('blobs', String(localId)); } catch (_) {} }
+  // [QA M2] Rechazo definitivo del servidor (_descartar): la foto pasa a cuarentena 7 días (la GC la borra después).
+  async function fotoBlobCuarentena(localId) {
+    try {
+      const r = await _idbGet('blobs', String(localId));
+      if (r && r.blob) await _idbPut('blobs', String(localId), { ...r, cuarentena: Date.now() });
+    } catch (_) {}
+  }
+  const _FOTO_GC_MS = 7 * 864e5;
 
   // Migración: ítems que ya tienen `fotoBase64` en la cola pasan a blob la primera vez. Si el blob no verifica,
   // el ítem queda como estaba (base64 en la cola): nunca se pierde una foto.
@@ -382,14 +390,24 @@ const OfflineManager = (() => {
     }));
     console.log('[Offline] ' + migrados.size + ' foto(s) de la cola pasadas a IndexedDB');
   }
-  // Blobs sin ítem en la cola (p. ej. encolar() falló por cuota después de guardar el blob) y de más de 1 día.
+  // GC de blobs. (1) Cuarentena vencida (>7 d): se borra. (2) Huérfanos (sin ítem en la cola) de más de 7 días: se
+  // borran, pero NO si la cola sale vacía (podría ser una lectura fallida de wh_queue, no una cola realmente vacía).
   async function _gcFotosHuerfanas() {
-    const refs = new Set(getQueue().map(i => i && i.params && i.params.fotoRef).filter(Boolean));
-    const viejos = await _idbRun('blobs', 'readonly', (s, set) => {
+    const cola = getQueue();
+    const refs = new Set(cola.map(i => i && i.params && i.params.fotoRef).filter(Boolean));
+    const colaVacia = !cola.length;
+    const ahora = Date.now();
+    const borrar = await _idbRun('blobs', 'readonly', (s, set) => {
       const out = []; const rq = s.openCursor();
-      rq.onsuccess = () => { const c = rq.result; if (!c) { set(out); return; } if (!refs.has(c.key) && c.value && (Date.now() - (c.value.ts || 0)) > 864e5) out.push(c.key); c.continue(); };
+      rq.onsuccess = () => {
+        const c = rq.result; if (!c) { set(out); return; }
+        const v = c.value || {};
+        if (v.cuarentena) { if (ahora - v.cuarentena > _FOTO_GC_MS) out.push(c.key); }
+        else if (!colaVacia && !refs.has(c.key) && (ahora - (v.ts || 0)) > _FOTO_GC_MS) out.push(c.key);
+        c.continue();
+      };
     });
-    for (const k of (viejos || [])) await fotoBlobBorrar(k);
+    for (const k of (borrar || [])) await fotoBlobBorrar(k);
   }
 
   // ── Cache helpers ─────────────────────────────────────────
@@ -1582,7 +1600,7 @@ const OfflineManager = (() => {
         if (res && res._descartar) {
           try { console.warn('[cola] ítem descartado por rechazo definitivo del servidor:', item.action, item.localId, res.error); } catch (_) {}
           _actualizarItemQueue(item.localId, 'synced');
-          if (item.params && item.params.fotoRef) fotoBlobBorrar(item.params.fotoRef);   // [2.13.609] terminado: el blob ya no hace falta
+          if (item.params && item.params.fotoRef) fotoBlobCuarentena(item.params.fotoRef);   // [QA M2] rechazo definitivo: la foto se guarda 7 días, no se borra
           continue;
         }
         _actualizarItemQueue(item.localId, (res && res.ok) ? 'synced' : 'error');
@@ -2140,7 +2158,7 @@ const OfflineManager = (() => {
 
   return {
     precargar, sincronizar, encolar, getQueue,
-    hidratar, fotoBlobGuardar, fotoBlobLeer, fotoBlobBorrar,   // [2.13.609 · FASE 1 almacenamiento]
+    hidratar, fotoBlobGuardar, fotoBlobLeer, fotoBlobBorrar, fotoBlobCuarentena,   // [2.13.609 · FASE 1 almacenamiento]
     _liberarAjenosRegenerables, escrituraSegura, quitarSeguro,
     validarPinLocal, onStatusChange,
     _guardarPersonalConPin,
