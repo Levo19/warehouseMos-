@@ -500,6 +500,10 @@ const OfflineManager = (() => {
   const _memFallback = new Map();  // key → último data escrito por guardar() (sobrevive al desalojo por cuota)
 
   function cargar(key) {
+    // [QA N1] Escritura crítica que NO entró en disco: la verdad es lo último escrito en memoria (disco tiene una
+    // versión VIEJA). Se devuelve SIEMPRE antes que el cache de parseo y que el disco, para que el siguiente
+    // encolar() construya sobre la cola completa y no pierda el ítem que no cupo.
+    if (_pendCrit.has(key) && _memFallback.has(key)) return _memFallback.get(key);
     // 1. Hit en cache de parseo
     const cached = _parseCache.get(key);
     if (cached && (Date.now() - cached.ts) < _PARSE_TTL_MS) {
