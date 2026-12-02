@@ -2641,6 +2641,21 @@ const API = (() => {
     } catch (_) { return params; }
   }
 
+  // [2.13.609 · FASE 1 almacenamiento] Foto sin red: se comprime (arriba) y se guarda como Blob en IndexedDB con
+  // clave = localId del ítem; en wh_queue va solo {fotoRef}. Si IDB falla, queda base64 en la cola como antes.
+  async function _fotoParaCola(params) {
+    const p = await _fotoLivianaParaCola(params);
+    try {
+      if (p && typeof p.fotoBase64 === 'string' && p.fotoBase64 && p.localId && typeof OfflineManager !== 'undefined' && OfflineManager.fotoBlobGuardar) {
+        if (await OfflineManager.fotoBlobGuardar(p.localId, p.fotoBase64, p.mimeType)) {
+          const { fotoBase64, ...resto } = p;
+          return { ...resto, fotoRef: p.localId };
+        }
+      }
+    } catch (_) {}
+    return p;
+  }
+
   async function post(params) {
     const idSesion = window.WH_CONFIG?.idSesion;
     if (idSesion && !params.idSesion) params = { ...params, idSesion };
@@ -2717,7 +2732,7 @@ const API = (() => {
         // localId → la RPC dedupea), aunque la fase de escritura directa se apague (rollback,
         // limpieza de localStorage, cambio de dispositivo) antes de que la cola se vacíe.
         // Si fuera a GAS, GAS no tiene ese localId en su SYNC_LOG → lo ejecutaría → DOBLE STOCK.
-        const localId = OfflineManager.encolar(params.action, { ...(await _fotoLivianaParaCola(params)), _viaDirecta: true });
+        const localId = OfflineManager.encolar(params.action, { ...(await _fotoParaCola(params)), _viaDirecta: true });
         return { ok: true, offline: true, localId, data: { idLocal: localId } };
       }
       // (si llegamos acá, _postDirecto devolvió null → seguir abajo)
@@ -2742,7 +2757,7 @@ const API = (() => {
     if (!navigator.onLine && !_WH_NO_GAS.has(params.action)) {
       if (params.action === 'crearLoteAdhesivo') return _loteAdhesivoSinConexion();
       if (params._fromQueue) return { ok: false, error: 'sin-conexion', _retry: true };
-      const _pOff = await _fotoLivianaParaCola(params);
+      const _pOff = await _fotoParaCola(params);
       const _selladoOff = (_whEscrituraDirecta() || _whImpresionDirecta() || _whLoteAdhesivoDirecto())
         ? { ..._pOff, _viaDirecta: true } : _pOff;
       const localIdOff = OfflineManager.encolar(params.action, _selladoOff);
@@ -2767,7 +2782,7 @@ const API = (() => {
       // corte de GAS (quedaban 'error' eternos con el operador creyendo que se guardó). Con el sello,
       // el replay va SIEMPRE por API._postCola → _postDirecto (idempotente por el id del localId).
       // Acciones no cableadas quedan 'error' visibles en cola — jamás van a GAS.
-      const _pOn = await _fotoLivianaParaCola(params);
+      const _pOn = await _fotoParaCola(params);
       const _sellado = (_whEscrituraDirecta() || _whImpresionDirecta() || _whLoteAdhesivoDirecto())
         ? { ..._pOn, _viaDirecta: true } : _pOn;
       const localId = OfflineManager.encolar(params.action, _sellado);
