@@ -2484,12 +2484,12 @@ const Session = (() => {
       localStorage.setItem('wh_sesion', payload);
     } catch(e) {
       if (e.name === 'QuotaExceededError' || /quota/i.test(e.message)) {
-        console.warn('[Sesion] localStorage lleno, limpiando caches grandes...');
-        // Borrar los caches MÁS grandes en orden (los que el offline precarga)
-        ['wh_guia_detalle', 'wh_preingresos', 'wh_productos', 'wh_stock',
-         'wh_proveedores', 'wh_ajustes', 'wh_auditorias_c', 'wh_ubicaciones'].forEach(function(k){
-          try { localStorage.removeItem(k); } catch(_){}
-        });
+        console.warn('[Sesion] localStorage lleno, liberando espacio (TIER1 → ajenos regenerables → TIER2)...');
+        // [2.13.608] Orden correcto: antes borraba primero wh_guia_detalle/wh_preingresos (trabajo del operador).
+        // Ahora: caches puros WH → caches regenerables de MOS/ME → recién trabajo en progreso, reintentando entre fases.
+        var _okSes = false;
+        try { _okSes = (typeof OfflineManager !== 'undefined' && OfflineManager.escrituraSegura) ? OfflineManager.escrituraSegura('wh_sesion', payload) : false; } catch(_){}
+        if (_okSes) { console.log('[Sesion] ✓ guardada tras liberar espacio'); return; }
         // Reintento
         try {
           localStorage.setItem('wh_sesion', payload);
@@ -12813,11 +12813,9 @@ const DespachoView = (() => {
   let _lsAvisoLleno = 0;   // [2.13.599] ts del último aviso: se re-arma a los 3 min (antes: uno por carga)
   function _lsSetSeguro(key, valor) {
     try { localStorage.setItem(key, valor); return true; } catch (e) {
-      for (const k of _LS_REGENERABLES) {
-        if (k === key) continue;
-        try { localStorage.removeItem(k); } catch (_) {}
-        try { localStorage.setItem(key, valor); return true; } catch (_) {}
-      }
+      // [2.13.608] TIER1 propio → ajenos regenerables (MOS/ME) → reintento → TIER2; si la clave es crítica y no
+      // entra: banner rojo persistente + reintento cada 30 s (en OfflineManager.escrituraSegura).
+      try { if (typeof OfflineManager !== 'undefined' && OfflineManager.escrituraSegura && OfflineManager.escrituraSegura(key, valor)) return true; } catch (_) {}
       console.warn('[WH] storage lleno · no se pudo guardar', key, (e && e.name) || e);
       if (Date.now() - _lsAvisoLleno > 180000) {
         _lsAvisoLleno = Date.now();

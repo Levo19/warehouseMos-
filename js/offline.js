@@ -224,6 +224,91 @@ const OfflineManager = (() => {
   ];
   const _STORAGE_TIER2 = ['wh_guia_detalle','wh_preingresos','wh_envasados'];
 
+  // [2.13.608 · FASE 0 almacenamiento] MOS/ME/WH comparten ~5 MB de localStorage (mismo origen). Antes WH solo
+  // liberaba SUS claves y el espacio seguía ocupado por cachés de MOS (MOS_CAT_CACHE pesa varios MB) → la
+  // escritura crítica fallaba. Esto borra SOLO cachés ajenos regenerables (se re-descargan solos); jamás
+  // sesión, caja, colas, borradores ni claves desconocidas. Devuelve bytes (aprox.) liberados.
+  const _AJENOS_EXACTOS = ['MOS_CAT_CACHE','mos_prov_prods_cache','mos_ops_det_cache_v1','mos_pn_cache','mos_promo_cache',
+    'mos_rotacion_cache_v1','mos_rotz_cache_v1','mosexpress_stock_zonas','mosexpress_db','mosexpress_meta_zona_cache','mosexpress_clima_v1'];
+  const _AJENOS_PREFIJOS = ['mos_alm_','mos_fin_','mos_liq_','mos_liq2_','mos_cfg_'];
+  function _liberarAjenosRegenerables() {
+    let bytes = 0;
+    try {
+      const claves = [];
+      for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k) claves.push(k); }
+      for (const k of claves) {
+        if (!(_AJENOS_EXACTOS.indexOf(k) >= 0 || _AJENOS_PREFIJOS.some(pf => k.startsWith(pf)))) continue;
+        try { const v = localStorage.getItem(k); bytes += (v ? v.length : 0) * 2; localStorage.removeItem(k); } catch (_) {}
+      }
+    } catch (_) {}
+    if (bytes) console.warn('[Offline] liberados ~' + Math.round(bytes / 1024) + ' KB de cachés ajenos regenerables (MOS/ME)');
+    return bytes;
+  }
+
+  // Claves cuyo contenido es trabajo del operador que no se puede perder.
+  function _esClaveCritica(k) { return /^(wh_queue|wh_sesion|wh_lista_sombra|wh_despacho_.*)$/.test(k); }
+
+  // Banner ROJO persistente (no toast) mientras haya escrituras críticas sin guardar; reintenta cada 30 s.
+  const _pendCrit = new Map();   // key → último valor serializado que NO entró
+  let _pendTimer = null;
+  function _bannerNoGuardado(mostrar) {
+    if (typeof document === 'undefined') return;
+    let el = document.getElementById('wh-banner-nosave');
+    if (!mostrar) { if (el) el.remove(); return; }
+    if (el) return;
+    const montar = () => {
+      if (document.getElementById('wh-banner-nosave') || !document.body) return;
+      el = document.createElement('div');
+      el.id = 'wh-banner-nosave';
+      el.setAttribute('role', 'alert');
+      el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#c62828;color:#fff;font:700 14px/1.3 system-ui,sans-serif;padding:10px 12px;text-align:center;box-shadow:0 2px 8px rgba(0,0,0,.4)';
+      el.textContent = '⚠ Operaciones sin guardar: no cierres WH, avisa al administrador';
+      document.body.appendChild(el);
+    };
+    if (document.body) montar(); else document.addEventListener('DOMContentLoaded', montar, { once: true });
+  }
+  // Orden: TIER1 propio → ajenos regenerables → reintento → TIER2. Devuelve true si entró.
+  function _escrituraConDesalojo(key, raw) {
+    const probar = () => { try { localStorage.setItem(key, raw); return true; } catch (_) { return false; } };
+    if (probar()) return true;
+    for (const k of _STORAGE_TIER1) {
+      if (k === key) continue;
+      try { localStorage.removeItem(k); if (typeof _invalidarParseCache === 'function') _invalidarParseCache(k); } catch (_) {}
+      if (probar()) return true;
+    }
+    _liberarAjenosRegenerables();
+    if (probar()) return true;
+    for (const k of _STORAGE_TIER2) {
+      if (k === key) continue;
+      try { localStorage.removeItem(k); if (typeof _invalidarParseCache === 'function') _invalidarParseCache(k); } catch (_) {}
+      if (probar()) return true;
+    }
+    return false;
+  }
+  function _reintentarPendientes() {
+    for (const [k, raw] of Array.from(_pendCrit.entries())) {
+      if (_escrituraConDesalojo(k, raw)) _pendCrit.delete(k);
+    }
+    if (!_pendCrit.size) {
+      if (_pendTimer) { clearInterval(_pendTimer); _pendTimer = null; }
+      _bannerNoGuardado(false);
+    }
+  }
+  function _marcarNoGuardado(key, raw) {
+    _pendCrit.set(key, raw);
+    _bannerNoGuardado(true);
+    if (!_pendTimer) _pendTimer = setInterval(_reintentarPendientes, 30000);
+  }
+  // Escritura segura para claves críticas fuera de guardar() (app.js). Nunca lanza.
+  function escrituraSegura(key, raw) {
+    if (_escrituraConDesalojo(key, raw)) {
+      if (_pendCrit.delete(key) && !_pendCrit.size) _reintentarPendientes();
+      return true;
+    }
+    if (_esClaveCritica(key)) _marcarNoGuardado(key, raw);
+    return false;
+  }
+
   function guardar(key, data) {
     // [v2.13.110] Invalidar cache de parseo ANTES de escribir — garantiza
     // que cualquier read concurrente que ocurra entre la invalidación y
@@ -232,7 +317,7 @@ const OfflineManager = (() => {
     // [2.13.596] Respaldo en memoria: si el storage está lleno (origen levo19.github.io compartido con
     // MOS/ME) el cleanup desaloja caches TIER1 entre sí y wh_guias quedaba vacío → "no cargan las guías".
     _memFallback.set(key, data);
-    try { localStorage.setItem(key, _serializar({ data, ts: Date.now() })); }
+    try { localStorage.setItem(key, _serializar({ data, ts: Date.now() })); if (_pendCrit.size && _pendCrit.delete(key) && !_pendCrit.size) _reintentarPendientes(); }
     catch(e) {
       // [v2.13.98 BUG CRITICO FIX] Cleanup en 2 fases preserva trabajo en progreso.
       //
@@ -326,6 +411,12 @@ const OfflineManager = (() => {
             return;
           }
         }
+        // [2.13.608] Fase 1b: cachés AJENOS regenerables (MOS/ME, mismo origen) ANTES de tocar TIER2
+        _liberarAjenosRegenerables();
+        if (_intentarGuardar()) {
+          console.log('[Offline] ✓ guardado tras liberar cachés ajenos:', key);
+          return;
+        }
         // Fase 2: TIER2 por edad (último recurso)
         console.warn('[Offline] TIER1 insuficiente · borrando TIER2 (trabajo del usuario en riesgo)');
         let liberadosT2 = 0;
@@ -343,6 +434,8 @@ const OfflineManager = (() => {
         }
         // Nada funcionó
         console.warn('[Offline] localStorage IMPOSIBLE · omitido:', key);
+        // [2.13.608] Clave crítica: banner rojo persistente + reintento cada 30 s (el dato sigue en _memFallback)
+        if (_esClaveCritica(key)) _marcarNoGuardado(key, _payloadFinal);
         if (typeof window !== 'undefined' && !window._whStorageWarned) {
           window._whStorageWarned = true;
           setTimeout(() => {
@@ -1718,6 +1811,7 @@ const OfflineManager = (() => {
 
   return {
     precargar, sincronizar, encolar, getQueue,
+    _liberarAjenosRegenerables, escrituraSegura,
     validarPinLocal, onStatusChange,
     _guardarPersonalConPin,
     getPersonalCache, getProductosCache, getEquivalenciasCache,
