@@ -175,7 +175,9 @@ const OfflineManager = (() => {
   const _IDB_HIDRATAR_MAX_MS = 5000;   // Safari a veces cuelga el open: pasado esto se sigue con localStorage
   let _idb = null, _idbAbriendo = null;
   let _idbOk = false;                  // true = hidratado y los TIER1 viven en IDB (guardar() hace put)
-  let _hidratando = null, _hidratarAbortada = false;
+  let _hidratando = null, _hidratarTardia = false, _hidratFin = false;
+  // true mientras hidratar() fue pedido y aún no terminó (ni por éxito, ni por fallo, ni por plazo vencido)
+  function _catalogoNoListo() { return !!(_hidratando && !_hidratFin); }
   const _kvMem = new Map();            // key → { data, ts } (verdad síncrona de los catálogos TIER1)
   let _kvBC = null;
 
@@ -244,8 +246,13 @@ const OfflineManager = (() => {
   // Cualquier clave que no se pueda migrar se queda en localStorage y cargar() la sigue sirviendo de ahí.
   async function _hidratarReal() {
     const enIdb = await _idbGetMany('kv', Array.from(_IDB_KEYS));
+    const poblados = [];   // claves que esta hidratación dejó en memoria (para repintar si llegó tarde)
+    const ponerMem = (key, ent) => {
+      const act = _kvMem.get(key);
+      if (act && (act.ts || 0) >= (ent.ts || 0)) return;   // ya hay una escritura igual o más nueva: no se pisa
+      _kvMem.set(key, ent); _invalidarParseCache(key); poblados.push(key);
+    };
     for (const key of _IDB_KEYS) {
-      if (_hidratarAbortada) return false;   // venció el plazo: ya se siguió con localStorage, no mezclar
       const idbVal = enIdb[key] && enIdb[key].data !== undefined ? enIdb[key] : null;
       let lsObj = null, lsRaw = null;
       try { lsRaw = localStorage.getItem(key); lsObj = lsRaw ? _deserializar(lsRaw) : null; } catch (_) {}
@@ -256,18 +263,18 @@ const OfflineManager = (() => {
           await _idbPut('kv', key, { data: lsObj.data, ts: lsObj.ts || Date.now() });
           const chk = await _idbGet('kv', key);
           if (chk && chk.ts === (lsObj.ts || chk.ts) && _mismaForma(chk.data, lsObj.data)) {
-            _kvMem.set(key, chk);
-            try { localStorage.removeItem(key); } catch (_) {}
+            // Si durante los await alguien reescribió la clave en localStorage, esa escritura es más nueva: no se borra.
+            let igual = false; try { igual = localStorage.getItem(key) === lsRaw; } catch (_) {}
+            if (igual) { ponerMem(key, chk); try { localStorage.removeItem(key); } catch (_) {} }
           }   // si no verifica: queda en localStorage (cargar() lo sirve de ahí)
         } catch (_) {}
         continue;
       }
       if (idbVal) {
-        _kvMem.set(key, idbVal);
+        ponerMem(key, idbVal);
         if (lsRaw) { try { localStorage.removeItem(key); } catch (_) {} }   // copia vieja de localStorage: IDB ya es más nuevo
       }
     }
-    if (_hidratarAbortada) return false;
     _idbOk = true;
     try {
       if (typeof BroadcastChannel !== 'undefined' && !_kvBC) {
@@ -281,6 +288,10 @@ const OfflineManager = (() => {
     } catch (_) {}
     try { await _migrarFotosCola(); } catch (e) { console.warn('[Offline] migrar fotos de la cola:', e); }
     try { await _gcFotosHuerfanas(); } catch (_) {}
+    // [QA M1] IDB respondió DESPUÉS del plazo: lo leído se aprovecha y la UI se repinta con ello.
+    if (_hidratarTardia && poblados.length) {
+      try { window.dispatchEvent(new CustomEvent('wh:data-refresh', { detail: { changed: poblados.map(k => k.replace(/^wh_/, '')) } })); } catch (_) {}
+    }
     return true;
   }
   function _mismaForma(a, b) {
@@ -293,17 +304,27 @@ const OfflineManager = (() => {
   function hidratar() {
     if (!_hidratando) {
       let t;
+      const _avisoSinCatalogo = () => {
+        try {
+          if (!navigator.onLine && !(cargar(KEYS.PRODUCTOS) || []).length && typeof toast === 'function')
+            toast('Catálogo no disponible, reabre la app', 'error', 10000);
+        } catch (_) {}
+      };
       _hidratando = Promise.race([
         _hidratarReal().catch(e => { console.warn('[Offline] IDB no disponible, sigo con localStorage:', e && e.name); return false; }),
-        new Promise(r => { t = setTimeout(() => { _hidratarAbortada = true; r(false); }, _IDB_HIDRATAR_MAX_MS); })
-      ]).then(ok => { clearTimeout(t); if (!ok) _idbOk = false; return ok; });
+        new Promise(r => { t = setTimeout(() => { _hidratarTardia = true; r(false); }, _IDB_HIDRATAR_MAX_MS); })
+      ]).then(ok => {
+        clearTimeout(t); _hidratFin = true;
+        if (!ok) { _idbOk = false; _avisoSinCatalogo(); }
+        return ok;
+      });
     }
     return _hidratando;
   }
 
   // Borra claves TIER1 de IDB y de memoria (cleanup por cambio de versión).
   async function _idbBorrarClaves(keys) {
-    keys.forEach(k => { _kvMem.delete(k); _invalidarParseCache(k); });
+    keys.forEach(k => { _kvMem.delete(k); _memFallback.delete(k); _invalidarParseCache(k); });
     for (const k of keys) { try { await _idbDel('kv', k); } catch (_) {} }
   }
 
@@ -565,9 +586,12 @@ const OfflineManager = (() => {
   // [2.13.609] Catálogos TIER1: memoria al instante + put asíncrono a IDB. Si el put falla, ese dato cae al flujo de
   // localStorage de siempre (con su desalojo) y la sesión sigue sin IDB. TIER0/TIER2 van directo a localStorage.
   function guardar(key, data) {
+    // [QA A1] Mientras IDB no terminó de hidratar, un catálogo TIER1 vacío NO se guarda: llevaría un ts más nuevo y
+    // pisaría al bueno que IDB aún no entregó.
+    if (_IDB_KEYS.has(key) && _catalogoNoListo() && Array.isArray(data) && !data.length) { console.warn('[Offline] guardado vacío omitido (IDB sin hidratar):', key); return; }
     if (!(_idbOk && _IDB_KEYS.has(key))) return _guardarLS(key, data);
     _invalidarParseCache(key);
-    _memFallback.set(key, data);
+    _memFallback.delete(key);   // [QA B4] el catálogo vive en _kvMem: no duplicarlo (cargar() no debe resucitar un dato viejo)
     _nuevaVersion(key);
     const entry = { data, ts: Date.now() };
     _kvMem.set(key, entry);
@@ -965,6 +989,11 @@ const OfflineManager = (() => {
       return precargar('manual');                 // sin corte → descarga completa (siembra el corte + server_ts)
     }
     if (_masterInflight) return _masterInflight;   // una descarga completa ya en vuelo → reusarla
+    // [2.13.609 · QA A1] Sin catálogo local (IDB sin hidratar / vacío) NO se fusiona el delta sobre una lista vacía: eso
+    // guardaría un catálogo truncado con ts más nuevo que pisaría al bueno. Se baja el completo.
+    let _hayBase = false;
+    try { const _b = cargar(KEYS.PRODUCTOS); _hayBase = Array.isArray(_b) && _b.length > 0; } catch (_) {}
+    if (!_hayBase || _catalogoNoListo()) return precargar('manual');
     let delta;
     try { delta = await API.descargarMaestrosDelta(desdeTs); }
     catch (e) { console.warn('[Offline] delta catálogo falló → full:', e && e.message); return precargar('manual'); }
@@ -2095,6 +2124,7 @@ const OfflineManager = (() => {
   // Si el producto no tiene fila en STOCK aún, crea una entrada temporal.
   function patchStockCache(codigoBarra, delta) {
     const stock = cargar(KEYS.STOCK) || [];
+    if (!stock.length && _catalogoNoListo()) return;   // [QA A1] no sembrar un stock parcial mientras IDB no hidrató
     const cb  = String(codigoBarra);
     const idx = stock.findIndex(s => String(s.codigoProducto) === cb);
     if (idx >= 0) {
