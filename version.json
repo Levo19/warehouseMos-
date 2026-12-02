@@ -1,1 +1,1 @@
-{"version":"2.13.609","build":"Almacenamiento: catálogos y fotos pendientes pasan a la base interna del navegador (IndexedDB); localStorage queda libre para sesión y cola. Sin cambios de uso."}
+{"version":"2.13.610","build":"Almacenamiento: cada equipo informa 1 vez al día cuánto ocupa el navegador (panel MOS Equipos y almacenamiento). Sin cambios de uso."}
