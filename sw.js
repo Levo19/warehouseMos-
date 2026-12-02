@@ -29,7 +29,7 @@ _fcmMsg.onBackgroundMessage(payload => {
   // Aviso visible → ya lo mostró el SDK. No hacer nada más.
 });
 
-const VERSION = '2.13.611';
+const VERSION = '2.13.612';
 const CACHE   = 'warehouse-v' + VERSION;
 // [egress] Cache dedicado de imágenes de Supabase Storage. Nombre que NO empieza con `warehouse-v` → el
 //   cleanup por prefijo del activate NO lo borra → las fotos sobreviven a los updates de la app y NO se
@@ -43,11 +43,16 @@ const LOCAL_ASSETS = [
   './reporte.html',
   './manifest.json',
   './version.json',
-  './js/app.js',
-  './js/api.js',
+  // [perf sueltos] app.js/api.js/offline.js con el MISMO ?v= que index.html (== VERSION: bumpear juntos). Antes se
+  // precacheaba './js/app.js' sin query y la pagina pide 'js/app.js?v=<version>' => el match exacto fallaba y solo
+  // el ignoreSearch del fallback lo salvaba. Los demas js llevan su propio ?v= en index.html: los precachea con la
+  // URL EXACTA _assetsVersionadosDe() (y su entrada sin query de abajo se descarta cuando aparece la versionada).
+  './js/app.js?v=' + VERSION,
+  './js/api.js?v=' + VERSION,
   './js/impresion-directa.js',
-  './js/espejo-cola.js',
-  './js/offline.js',
+  // [FASE 3 storage] espejo-cola.js con el MISMO ?v= que index.html (== VERSION): se carga ANTES de offline.js.
+  './js/espejo-cola.js?v=' + VERSION,
+  './js/offline.js?v=' + VERSION,
   './js/scanner.js',
   './js/sounds.js',
   // [534] faltaban: sin ellos, un arranque sin red dejaba `Photos`/`Voice` inexistentes
@@ -67,17 +72,50 @@ const LOCAL_ASSETS = [
 // Cada asset cacheado dispara postMessage al cliente para mostrar
 // barra de progreso real en el banner de update. Un fallo individual
 // no aborta el install (Promise.allSettled mental).
+// [perf sueltos] Assets propios VERSIONADOS que pide index.html (<script src> / <link href> relativos con ?v=): se
+// precachean con la URL EXACTA (mismo query) y se descarta su gemela sin query de LOCAL_ASSETS. Si index.html no
+// baja (sin red), devuelve [] y el install sigue con la lista fija de siempre.
+async function _assetsVersionadosDe(pagina) {
+  try {
+    const res = await fetch(new Request(pagina, { cache: 'no-store' }));
+    if (!res || !res.ok) return [];
+    const html = await res.text();
+    const out = [];
+    const re = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*"([^"]+)"/gi;
+    let m;
+    while ((m = re.exec(html))) {
+      const u = m[1];
+      if (/^(?:[a-z]+:|\/\/|\/|#)/i.test(u) || u.indexOf('?v=') === -1) continue;   // solo relativos propios con ?v=
+      const rel = u.startsWith('./') ? u : './' + u;
+      if (out.indexOf(rel) === -1) out.push(rel);
+    }
+    return out;
+  } catch (_) { return []; }
+}
+// Ultimo recurso SIN RED: mismo path en NUESTRA cache aunque el ?v= difiera (solo cuando la red ya fallo).
+async function _matchMismoPath(req) {
+  try { if (new URL(req.url).pathname.endsWith('version.json')) return null; } catch (_) { return null; }   // version.json: nunca ignoreSearch
+  try { const c = await caches.open(CACHE); return (await c.match(req, { ignoreSearch: true })) || null; } catch (_) { return null; }
+}
+
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    const total = LOCAL_ASSETS.length;
+    let lista = LOCAL_ASSETS.slice();
+    const desc = await _assetsVersionadosDe('./index.html');
+    for (const u of desc) {
+      const sinQ = u.split('?')[0];
+      lista = lista.filter(x => x !== sinQ);
+      if (lista.indexOf(u) === -1) lista.push(u);
+    }
+    const total = lista.length;
     let done = 0;
     async function _broadcast(payload) {
       const cs = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
       cs.forEach(c => { try { c.postMessage(payload); } catch(_){} });
     }
     await _broadcast({ type: 'sw-install-progress', done: 0, total, version: VERSION });
-    for (const url of LOCAL_ASSETS) {
+    for (const url of lista) {
       try {
         await cache.add(new Request(url, { cache: 'no-store' }));
       } catch (err) {
@@ -170,23 +208,38 @@ self.addEventListener('fetch', e => {
     path.endsWith('.js') || path.endsWith('manifest.json')
   );
   if (esCritico) {
+    // [perf sueltos] Mismo criterio que MOS:
+    //   1) red con tope de 3 s;
+    //   2) red lenta => SOLO la URL EXACTA de la cache (nunca un js de otra version bajo un HTML nuevo);
+    //   3) sin match exacto => esperar la red completa (tope 15 s);
+    //   4) la red fallo DE VERDAD => mismo path con otro ?v= en nuestra cache (_matchMismoPath, nunca version.json);
+    //   5) documento => index.html cacheado; si no, Response.error().
+    // (version.json no entra aqui: tiene su rama propia network-first arriba.)
     e.respondWith((async () => {
+      const _guardar = (net) => {
+        try {
+          if (net && net.status === 200 && (net.type === 'basic' || net.type === 'cors')) {
+            const clone = net.clone();
+            caches.open(CACHE).then(c => c.put(e.request, clone)).catch(() => {});
+          }
+        } catch (_) {}
+      };
+      const netPromise = fetch(e.request).catch(() => null);   // nunca rechaza: null = la red fallo
+      const _conTope = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r(undefined), ms))]);   // undefined = tope
       try {
-        const net = await Promise.race([
-          fetch(e.request),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000))
-        ]);
-        if (net && net.status === 200 && (net.type === 'basic' || net.type === 'cors')) {
-          const clone = net.clone();
-          caches.open(CACHE).then(c => c.put(e.request, clone)).catch(() => {});
-        }
-        // [534] ignoreSearch: index.html ahora pide js/app.js?v=2.13.585. Sin esto, el
-        // fallback offline hacía MISS contra la entrada precacheada './js/app.js' (sin
-        // query) y la app no levantaba sin red. Con ignoreSearch, el ?v= sirve para
-        // reventar el caché HTTP del navegador sin romper el precache del SW.
-        return net || (await caches.match(e.request, { ignoreSearch: true })) || Response.error();
+        const net = await _conTope(netPromise, 3000);
+        if (net) { _guardar(net); return net; }
+        const exacto = await caches.match(e.request);
+        if (exacto) return exacto;
+        const netFull = (net === undefined) ? await _conTope(netPromise, 15000) : null;
+        if (netFull) { _guardar(netFull); return netFull; }
+        // La red fallo de verdad (o supero 3 s + 15 s sin responder).
+        const mismo = await _matchMismoPath(e.request);
+        if (mismo) return mismo;
+        if (e.request.destination === 'document') return (await caches.match('./index.html')) || Response.error();
+        return Response.error();
       } catch (_) {
-        const cached = await caches.match(e.request, { ignoreSearch: true });
+        const cached = (await caches.match(e.request)) || (await _matchMismoPath(e.request));
         if (cached) return cached;
         if (e.request.destination === 'document') return (await caches.match('./index.html')) || Response.error();
         return Response.error();

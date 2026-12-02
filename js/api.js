@@ -475,6 +475,20 @@ const API = (() => {
     return p;
   }
 
+  // [SQL 1060] RPCs de lectura NUEVAS con caída a la lectura de siempre. Si el servidor responde 404 (la función no
+  // existe: SQL sin aplicar o tras su rollback) se deja de intentar por 10 min para no pagar un 404 en cada poll.
+  // Cualquier otro error solo cae a la lectura de siempre en ESA llamada.
+  const _RPC_NUEVA_AUSENTE_MS = 600000;
+  const _rpcNuevaAusente = {};   // fn -> Date.now() del último 404
+  function _rpcNuevaDisponible(fn) {
+    const t = _rpcNuevaAusente[fn];
+    return !t || (Date.now() - t) > _RPC_NUEVA_AUSENTE_MS;
+  }
+  function _rpcNuevaFallo(fn, e) {
+    if (e && e.status === 404) _rpcNuevaAusente[fn] = Date.now();
+    try { console.warn('[' + fn + '] cae a la lectura de siempre:', (e && e.message) || e); } catch (_) {}
+  }
+
   // Llama una RPC de LECTURA directo a PostgREST (apikey + Bearer + Profile). profile='wh' (default) o 'mos' (catálogo).
   // [perf 500x] `ms` configurable: las RPC PESADAS (catálogo ~1.9MB, dashboard) legítimamente tardan >12s en
   // redes lentas o bajo cola; con 12s abortaban y caían a GAS (doble-pago directo-abortado + cold-start GAS).
@@ -1248,6 +1262,19 @@ const API = (() => {
       return { ok: true, data: rows };
     }
     if (action === 'getPickup') {
+      // [SQL 1060] UNA fila por id (wh.get_pickup_rls) en vez de bajar wh.pickups completa (~635 filas) para buscarla.
+      // Lectura FRESCA (sin cache): quien la usa (_sincronizarPickupActivo) quiere el estado real del pickup.
+      // RPC ausente (1060 sin aplicar / rollback) o cualquier error => lo de siempre (tabla completa + find).
+      if (_rpcNuevaDisponible('get_pickup_rls') && params.idPickup != null && String(params.idPickup).trim() !== '') {
+        try {
+          const o = await _sbRpcWH('get_pickup_rls', { p: { idPickup: String(params.idPickup) } });
+          if (o && o.ok === true && o.data) {
+            const p1 = _sbRowsToObjsFront('pickups', [o.data])[0];
+            return { ok: true, data: { ...p1, items: _pickupItemsParse(p1.items) } };
+          }
+          if (o && o.ok === false && o.error === 'Pickup no encontrado') return { ok: false, error: 'Pickup no encontrado' };
+        } catch (e) { _rpcNuevaFallo('get_pickup_rls', e); }
+      }
       const rows = await _sbLeerTablaWH('pickups');
       const p = rows.find(r => String(r.idPickup) === String(params.idPickup));
       if (!p) return { ok: false, error: 'Pickup no encontrado' };
@@ -1255,13 +1282,25 @@ const API = (() => {
     }
     if (action === 'getListasSombra') {
       // Listas DISPONIBLE/EN_USO + completadas de HOY (TZ Lima). Réplica fiel de getListasSombra (GAS).
-      // [TANDA C] Por _dedupRead: en vuelo compartida + cache 10s (no hay dominio en ops_meta para listas_sombra; ver
-      // docs/propuesta_1060_listas_sombra.sql). Una ESCRITURA propia vacía el cache (_invalidarLecturas) => lectura fresca.
+      // [TANDA C] Por _dedupRead: en vuelo compartida + cache 10s. Una ESCRITURA propia vacía el cache
+      // (_invalidarLecturas) => lectura fresca.
+      // [SQL 1060] (a) wh.listas_sombra_vigentes_rls(): solo DISPONIBLE/EN_USO + completadas desde ayer (superconjunto
+      //   del filtro de abajo, que se sigue aplicando igual) en vez de la tabla completa (~1.2 MB). RPC ausente o error
+      //   => leer_tabla_rls('listas_sombra') como siempre.
+      // (b) dominio 'listas_sombra' de wh.ops_meta: con el canal realtime sano y la versión sin cambios, la lectura
+      //   cacheada sigue vigente (tope _OPSV_MAX_MS = 60s) => el poll de 15s no baja nada si nadie tocó las listas.
+      //   Dominio ausente (1060 sin aplicar) o canal caído => cache de 10s por tiempo, EXACTO como antes.
       const out = await _dedupRead('raw:listas_sombra', 10000, async () => {
+        if (_rpcNuevaDisponible('listas_sombra_vigentes_rls')) {
+          try {
+            const o1 = await _sbRpcWH('listas_sombra_vigentes_rls', {});
+            if (o1 && o1.ok === true && Array.isArray(o1.data)) return o1;
+          } catch (e) { _rpcNuevaFallo('listas_sombra_vigentes_rls', e); }
+        }
         const o = await _sbRpcWH('leer_tabla_rls', { p_tabla: 'listas_sombra' });
         if (!o || o.ok === false) throw new Error((o && o.error) || 'listas error');
         return o;
-      });
+      }, 'listas_sombra');
       const hoyMs = _diaLimaMs(new Date());
       const incluirCompletadas = !!params.incluirCompletadas;
       const rows = [];

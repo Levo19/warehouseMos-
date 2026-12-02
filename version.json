@@ -1,1 +1,1 @@
-{"version":"2.13.611","build":"Almacenamiento: copia de respaldo de la cola y del trabajo en curso en la base interna del navegador (IndexedDB); se recupera sola si el navegador pierde datos. Sin cambios de uso."}
+{"version":"2.13.612","build":"Listas sombra y pickup por id: el panel ya no baja la tabla completa (SQL 1060) y el modo sin red encuentra los archivos con su version exacta."}
