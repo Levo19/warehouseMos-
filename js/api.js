@@ -2630,7 +2630,9 @@ const API = (() => {
         if (!w || !h) break;
         if (w > max || h > max) { if (w >= h) { h = Math.round(h * max / w); w = max; } else { w = Math.round(w * max / h); h = max; } }
         const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        const cx = cv.getContext('2d');
+        cx.fillStyle = '#fff'; cx.fillRect(0, 0, w, h);   // PNG con transparencia → fondo blanco (JPEG no tiene alfa)
+        cx.drawImage(img, 0, 0, w, h);
         const out = (cv.toDataURL('image/jpeg', q).split(',')[1] || '');
         if (out.length >= 500 && out.length < mejor.length) mejor = out;
         if (mejor.length <= _FOTO_ENCOLAR_MAX) break;
