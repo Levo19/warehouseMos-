@@ -140,7 +140,7 @@ const OfflineManager = (() => {
         // antes cada deploy hacía que TODOS los equipos bajaran ~1.9MB a la vez. Ahora arrancan de la caché + delta
         // (catalogo_wh_delta). Si cambió el esquema (CAT_SCHEMA_VER) se descarta y baja completo una vez.
         const _schemaOk = localStorage.getItem('wh_cat_schema') === CAT_SCHEMA_VER;
-        const PRESERVAR = /^(wh_sesion|wh_device_id|wh_app_version|wh_audio_ok|wh_perms_done_v.*|wh_personal|wh_admin_cache|wh_queue|wh_gas_url|wh_despacho_.*|wh_lista_sombra|wh_lote_auto|wh_env_deshacer)$/;
+        const PRESERVAR = /^(wh_sesion|wh_device_id|wh_app_version|wh_audio_ok|wh_perms_done_v.*|wh_personal|wh_admin_cache|wh_queue|wh_gas_url|wh_despacho_.*|wh_lista_sombra|wh_lote_auto|wh_env_deshacer|wh_stele_dia|wh_stele_persist)$/;
         const PRESERVAR_CAT = /^(wh_productos|wh_equivalencias|wh_cat_sync_ts|wh_cat_version|wh_cat_full_ts|wh_cat_schema|wh_master_sig)$/;
         let borrados = 0;
         Object.keys(localStorage).forEach(k => {
