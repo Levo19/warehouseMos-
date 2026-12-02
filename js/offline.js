@@ -90,7 +90,7 @@ const OfflineManager = (() => {
 
   // [2.13.604] Al reconectar también se retoman los ↺ Deshacer de envasados encolados (wh_env_deshacer): sincronizar()
   // sale temprano si la cola está vacía, y una intención persistida (p.ej. tras recargar) igual debe ejecutarse.
-  window.addEventListener('online',  () => { _notificar(); sincronizar(); setTimeout(() => { try { _envDeshacerProcesar(); } catch (_) {} }, 1500); });
+  window.addEventListener('online',  () => { _notificar(); _boReset(); sincronizar(); setTimeout(() => { try { _envDeshacerProcesar(); } catch (_) {} }, 1500); });
   window.addEventListener('offline', () => _notificar());
 
   // [FIX lag sync] Reintento PERIÓDICO de la cola. Antes sincronizar() solo corría en el evento 'online',
@@ -100,7 +100,7 @@ const OfflineManager = (() => {
   // reentrante-seguro (el guard _syncing evita solapes). No hace nada si la cola está vacía.
   setInterval(() => {
     if (!navigator.onLine || _syncing) return;
-    if (getQueue().some(i => i.status === 'pending' || i.status === 'error')) sincronizar();
+    if (getQueue().some(i => i.status === 'pending' || (i.status === 'error' && _boVencido(i.localId)))) sincronizar(false, true);
     // [2.13.604] Intenciones de deshacer pendientes (reintentos con backoff propio; no hace nada si no hay).
     else { try { _envDeshacerProcesar(); } catch (_) {} }
   }, 20000);
@@ -697,7 +697,19 @@ const OfflineManager = (() => {
     return localId;
   }
 
+  // [TANDA C] Backoff exponencial POR ÍTEM para los reintentos periódicos (20s→40→80…tope 5 min). Solo en memoria y solo
+  // decide CUÁNDO se vuelve a intentar un ítem en 'error': no cambia qué se envía ni la idempotencia (mismo localId/id
+  // sembrado). Reconectar ('online') o un sync explícito lo reinician; un ítem que sincroniza sale del mapa.
+  const _bo = new Map();   // localId -> { n, next }
+  const _BO_BASE_MS = 20000, _BO_MAX_MS = 300000;
+  function _boReset() { _bo.clear(); }
+  function _boVencido(localId) { const e = _bo.get(localId); return !e || Date.now() >= e.next; }
+  function _boFalla(localId) {
+    const n = ((_bo.get(localId) || {}).n || 0) + 1;
+    _bo.set(localId, { n, next: Date.now() + Math.min(_BO_BASE_MS * Math.pow(2, n - 1), _BO_MAX_MS) });
+  }
   function _actualizarItemQueue(localId, status) {
+    if (status === 'error') _boFalla(localId); else _bo.delete(localId);
     // [2.13.604] Al fijar el resultado se limpia la marca de "en vuelo" (enVueloTs): el envío ya terminó.
     // Lectura FRESCA (QA L2): otra pestaña (↺ Deshacer) pudo cambiar la cola durante el await del envío.
     _invalidarParseCache(KEYS.QUEUE);
@@ -1077,13 +1089,14 @@ const OfflineManager = (() => {
   }
 
   // ── Sincronización ────────────────────────────────────────
-  async function sincronizar() {
+  async function sincronizar(_x, soloVencidos) {
     if (!navigator.onLine || _syncing) return;
     // [Fix v2.9.1] Antes solo procesábamos status='pending'. Pero
     // limpiarSincronizados() preservaba items con status='error' y nunca
     // los reintentábamos → quedaban infinitamente en la cola disparando
     // "X operaciones por sincronizar". Ahora reintentamos también los error.
-    const queue = getQueue().filter(i => i.status === 'pending' || i.status === 'error');
+    // [TANDA C] El drainer periódico (soloVencidos) salta los 'error' que aún están en su espera de backoff.
+    const queue = getQueue().filter(i => i.status === 'pending' || (i.status === 'error' && (!soloVencidos || _boVencido(i.localId))));
     if (!queue.length) return;
 
     _syncing = true;
