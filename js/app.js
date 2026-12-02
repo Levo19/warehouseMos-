@@ -4349,14 +4349,18 @@ const App = (() => {
     // espera al poller) y precargarOperacional emite 'wh:data-refresh' → silentRefresh,
     // que es render DIFF: solo se repintan las cards cuyo stock cambió, con flash sutil.
     // Money-safe: no recarga la app, no toca sheets abiertos, no pisa nada en edición.
+    // [TANDA C] Antes: 700ms y TODOS los equipos bajaban las 6 RPC tras cada transacción de stock. Ahora: trailing
+    // throttle de 3s + jitter 0-1s (si ya hay uno agendado no se reinicia: sin inanición en ráfagas) y solo baja lo
+    // que la vista activa necesita y cuyo dominio de ops_meta cambió (offline.js, piso propio de 3s).
     let _stockRtT = null;
+    window.__whVistaActiva = () => currentView;
     window.addEventListener('wh:stock-realtime', () => {
       if (document.hidden) return;
-      if (_stockRtT) clearTimeout(_stockRtT);
+      if (_stockRtT) return;
       _stockRtT = setTimeout(() => {
         _stockRtT = null;
-        try { OfflineManager.precargarOperacional(true); } catch (_) {}
-      }, 700);
+        try { OfflineManager.precargarOperacional(false, { auto: true }); } catch (_) {}
+      }, 3000 + Math.floor(Math.random() * 1000));
     });
 
     // Escuchar refresh silencioso → actualizar vista activa sin flicker
@@ -15359,7 +15363,25 @@ const DespachoView = (() => {
     }
   }
 
+  // [TANDA C] Guarda en vuelo: ráfagas (evento realtime + timer + acciones manuales + volver a primer plano) se
+  // COALESCEN en una sola lectura en vuelo + UNA relectura posterior (fresca si alguna de las pedidas era forzada).
+  // Los reintentos de carga inicial (_retry>0) pasan directo: ya son secuenciales.
+  let _pollEnVuelo = false, _pollRerun = null;
   async function _pollPickups(_retry, _suave) {
+    if (!_retry && _pollEnVuelo) {
+      _pollRerun = { suave: (_pollRerun ? _pollRerun.suave : true) && !!_suave };
+      return;
+    }
+    if (!_retry) _pollEnVuelo = true;
+    try { await _pollPickupsImpl(_retry, _suave); }
+    finally {
+      if (!_retry) {
+        _pollEnVuelo = false;
+        if (_pollRerun) { const r = _pollRerun; _pollRerun = null; try { _pollPickups(0, r.suave); } catch (_) {} }
+      }
+    }
+  }
+  async function _pollPickupsImpl(_retry, _suave) {
     // [perf sesión larga] No pollear/renderizar con la pestaña oculta: el feed se refresca al volver a
     // 'visible' (handler central). Ahorra red + re-render de fondo todo el turno. El realtime/manual re-llama
     // esta función al volver. (El timer sigue tickeando pero sale barato.)
@@ -15572,7 +15594,12 @@ const DespachoView = (() => {
     // El poller de 30s queda de respaldo. Listener una sola vez (guard).
     if (!_pickupRtWired) {
       _pickupRtWired = true;
-      window.addEventListener('wh:pickups-realtime', () => { try { _pollPickups(); } catch (_) {} });
+      // [TANDA C] debounce trailing 400ms: varias subidas de ops_meta['pickups'] seguidas = 1 lectura fresca.
+      let _pkRtT = null;
+      window.addEventListener('wh:pickups-realtime', () => {
+        if (_pkRtT) return;
+        _pkRtT = setTimeout(() => { _pkRtT = null; try { _pollPickups(); } catch (_) {} }, 400);
+      });
     }
   }
 

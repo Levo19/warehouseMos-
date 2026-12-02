@@ -759,9 +759,11 @@ const API = (() => {
   // 4s colapsa esa ráfaga en UN solo round-trip compartido. Devuelve la respuesta
   // CRUDA del RPC {ok,data:[...]} (igual que _sbRpcWH) para no cambiar a los callers.
   function _sbStockEnriquecidoFull() {
+    // [TANDA C] dominio 'stock': con el canal sano la lectura sigue vigente mientras wh.ops_meta['stock'] no suba
+    // (tope 60s). Cualquier duda/escritura propia => micro-cache 4s de siempre.
     return _dedupRead('stock_full', 4000, async () => {
       return await _sbRpcWH('stock_enriquecido_rls', { solo_alertas: false });
-    });
+    }, 'stock');
   }
 
   // [BUG A · cutover] descargarOperacional DIRECTO a Supabase. Cierra el agujero del cutover:
@@ -771,23 +773,40 @@ const API = (() => {
   // directo de Supabase reusando los MISMOS lectores ya probados (_sbLeerTablaWH + stock_enriquecido_rls),
   // con el shape EXACTO que devuelve descargarOperacional de GAS: { ok, data:{ guias, detalles,
   // preingresos, stock, ajustes, auditorias } }. Cualquier fallo LANZA → el llamador cae a GAS (seguro).
-  async function _descargarOperacionalDirecto() {
+  // [TANDA C] `ds` = lista opcional de datasets a bajar (guias, detalles, preingresos, ajustes, auditorias, stock).
+  // Sin `ds` => los 6 (comportamiento de siempre). Con `ds` solo viajan esas RPC y `data` trae solo esas claves
+  // (precargarOperacional ignora las claves ausentes: no pisa nada).
+  async function _descargarOperacionalDirecto(ds) {
+    const want = k => !ds || ds.indexOf(k) >= 0;
+    const nada = Promise.resolve(undefined);
     const [guias, detalles, preingresos, ajustes, auditorias, stockR] = await Promise.all([
-      _sbLeerTablaWH('guias'),
-      _sbGuiaDetalleOperacional(),  // [CARGA INTELIGENTE] detalle filtrado (abiertas + últimos _GD_DIAS), NO el global
-      _sbLeerTablaWH('preingresos'),
-      _sbLeerTablaWH('ajustes'),
-      _sbLeerTablaWH('auditorias'),
-      _sbStockEnriquecidoFull()
+      want('guias')       ? _sbLeerTablaWH('guias')       : nada,
+      want('detalles')    ? _sbGuiaDetalleOperacional()   : nada,  // [CARGA INTELIGENTE] detalle filtrado (abiertas + últimos _GD_DIAS), NO el global
+      want('preingresos') ? _sbLeerTablaWH('preingresos') : nada,
+      want('ajustes')     ? _sbLeerTablaWH('ajustes')     : nada,
+      want('auditorias')  ? _sbLeerTablaWH('auditorias')  : nada,
+      want('stock')       ? _sbStockEnriquecidoFull()     : nada
     ]);
-    // stock: mismo shape vivo que API.getStock (stock_enriquecido_rls) — gana al Sheet congelado.
-    // [40x] LANZA si el RPC de stock fallo (igual que _sbLeerTablaWH lanza para las otras 5) -> el llamador
-    // cae a GAS. NUNCA devolver stock=[] con ok:true: pisaria el cache bueno con vacio.
-    if (!stockR || stockR.ok === false || !Array.isArray(stockR.data)) {
-      throw new Error('stock_enriquecido_rls fallo: ' + ((stockR && stockR.error) || 'shape invalido'));
+    const data = {};
+    if (want('guias'))       data.guias = guias;
+    if (want('detalles'))    data.detalles = detalles;
+    if (want('preingresos')) data.preingresos = preingresos;
+    if (want('ajustes'))     data.ajustes = ajustes;
+    if (want('auditorias'))  data.auditorias = auditorias;
+    if (want('stock')) {
+      // stock: mismo shape vivo que API.getStock (stock_enriquecido_rls) — gana al Sheet congelado.
+      // [40x] LANZA si el RPC de stock fallo -> el llamador cae a GAS. NUNCA devolver stock=[] con ok:true:
+      // pisaria el cache bueno con vacio.
+      if (!stockR || stockR.ok === false || !Array.isArray(stockR.data)) {
+        throw new Error('stock_enriquecido_rls fallo: ' + ((stockR && stockR.error) || 'shape invalido'));
+      }
+      data.stock = stockR.data;
     }
-    const stock = stockR.data;
-    return { ok: true, data: { guias, detalles, preingresos, stock, ajustes, auditorias } };
+    return { ok: true, data };
+  }
+  // [TANDA C] Versiones vivas de wh.ops_meta para que offline.js salte lo que no cambió. ok=false => no confiar.
+  function _opsVersiones() {
+    return { ok: !!(_OPSV.ok && _OPSV.sub), v: Object.assign({}, _OPSV.v) };
   }
 
   // ── CATÁLOGO directo (mos.catalogo_wh_rls) — reemplaza descargarMaestros. Specs invertidos de _CAT_SPECS (MigracionCatalogo.gs).
@@ -2933,6 +2952,30 @@ const API = (() => {
     } catch (_) { /* sin baseline => camino anterior */ }
   }
 
+  let _invVerEnCurso = false;
+  async function _invalidarPorVersion() {
+    if (!(_OPSV.ok && _OPSV.sub) || _invVerEnCurso) { _invalidarLecturas(); return; }
+    _invVerEnCurso = true;
+    const gen = _opsvGen;
+    _OPSV.ok = false;   // mientras se verifica: micro-cache 4s (igual que antes); nadie lee un dato vigente "por versión" viejo
+    try {
+      const token = await _mintTokenWH();
+      const res = await _whFetchTimeout(`${_SB_URL}/rest/v1/ops_meta?select=dominio,version`, {
+        method: 'GET',
+        headers: { 'apikey': _SB_ANON, 'Authorization': 'Bearer ' + token, 'Accept-Profile': 'wh' }
+      }, 8000);
+      const rows = res.ok ? await res.json().catch(() => null) : null;
+      if (!Array.isArray(rows) || !rows.length || gen !== _opsvGen) throw new Error('sin versiones');
+      rows.forEach(r => _opsvSet(String(r.dominio || ''), r.version));   // los dominios que subieron quedan viejos solos
+      // Lo que no es versionado (sin dominio) se vacía igual: es barato y evita datos de antes de la pausa.
+      for (const [k, v] of Array.from(_readCache.entries())) { if (v && v.ver === undefined) _readCache.delete(k); }
+      if (gen === _opsvGen && _OPSV.sub) _OPSV.ok = true;
+    } catch (_) {
+      _invalidarLecturas();   // duda => camino anterior
+      if (gen === _opsvGen && _OPSV.sub) _opsvBaseline();   // reconstruye el baseline completo
+    } finally { _invVerEnCurso = false; }
+  }
+
   function _rtCablearListeners() {
     if (_RT.listeners || typeof window === 'undefined') return;
     _RT.listeners = true;
@@ -2944,9 +2987,11 @@ const API = (() => {
     };
     try {
       // [QA 600] Al volver a primer plano / reconectar, el WS pudo morir dormido: descartar lo cacheado → la próxima lectura va fresca.
-      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { _invalidarLecturas(); reasegurar(); } });
+      // [TANDA C] En vez de vaciar TODO el cache al volver, se relee wh.ops_meta (7 filas) y solo quedan viejas las lecturas
+      // de los dominios cuya versión subió. Si no se puede, cae a vaciar todo (como antes).
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { _invalidarPorVersion(); reasegurar(); } });
       window.addEventListener('focus',  reasegurar);
-      window.addEventListener('online', () => { _invalidarLecturas(); reasegurar(); });
+      window.addEventListener('online', () => { _invalidarPorVersion(); reasegurar(); });
     } catch (_) {}
   }
 
@@ -2978,14 +3023,15 @@ const API = (() => {
     catalogoVersion:      ()     => _catalogoVersion(),
     // [Realtime catálogo] Suscripción WebSocket a mos.catalogo_meta (UPDATE) → propagación ~0s.
     // ADITIVA: el poller de ~50s sigue como fallback. Singleton + carga defensiva (no rompe si falla).
+    opsVersiones: () => _opsVersiones(),   // [TANDA C]
     iniciarRealtimeCatalogo: ()  => _iniciarRealtimeCatalogo(),
     detenerRealtimeCatalogo: ()  => _detenerRealtimeCatalogo(),
     // [BUG A · cutover] Si el dispositivo escribe Y/O lee directo a Supabase, el operacional
     // (que alimenta el listado de Guías) DEBE leerse directo — si no, nunca vería sus propias
     // guías directas 'G_L...' a través del GAS (cache stale). Ante cualquier fallo → GAS.
-    descargarOperacional: async () => {
+    descargarOperacional: async (ds) => {
       if ((_whLecturaDirecta() || _whEscrituraDirecta()) && navigator.onLine) {
-        try { return await _descargarOperacionalDirecto(); }
+        try { return await _descargarOperacionalDirecto(ds); }
         catch (_) { /* cae a GAS abajo */ }
       }
       return call({ action: 'descargarOperacional' });

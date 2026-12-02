@@ -32,6 +32,7 @@ const OfflineManager = (() => {
   // ── Estado ────────────────────────────────────────────────
   let _syncing       = false;
   let _opLoading     = false;  // guard: evitar llamadas concurrent a precargarOperacional
+  let _opInflightAuto = false;  // [TANDA C] la descarga en vuelo es un refresco automático (subconjunto de datasets)
   let _opInflight    = null;   // [perf v2.13.242] promesa operacional en vuelo → callers concurrentes la REUSAN
   let _lastOpTs      = 0;      // timestamp de la última llamada a precargarOperacional
   const OP_MIN_MS    = 15000;  // mínimo 15s entre llamadas operacionales
@@ -1179,17 +1180,67 @@ const OfflineManager = (() => {
   // Atajo para el caso más común (estado de carretas).
   function marcarCargadoresPendiente(id, ttlMs) { marcarPreingresoPendiente(id, 'cargadores', ttlMs); }
 
-  async function precargarOperacional(forzar = false) {
+  // [TANDA C] Qué datasets operacionales necesita cada VISTA para el refresco AUTOMÁTICO (timer 60s / realtime de stock).
+  // Vistas no listadas => todos (conservador). Las llamadas explícitas (navegar, tras escribir, 🔄) siguen bajando todo.
+  // dataset -> dominio de wh.ops_meta que lo invalida (ajustes/auditorías cambian junto al stock).
+  const _OP_TODOS  = ['guias', 'detalles', 'preingresos', 'ajustes', 'auditorias', 'stock'];
+  const _OP_DOM    = { guias: 'guias', detalles: 'guias', preingresos: 'preingresos', stock: 'stock', ajustes: 'stock', auditorias: 'stock' };
+  const _OP_VISTA  = {
+    despacho:    ['guias', 'stock'],
+    guias:       ['guias', 'detalles', 'stock'],
+    preingresos: ['preingresos', 'guias', 'detalles'],
+    envasador:   ['stock', 'ajustes', 'auditorias'],
+    envasados:   ['stock', 'ajustes', 'auditorias']
+  };
+  const _OP_SEGURIDAD_MS = 180000;   // red de seguridad: aunque la versión no cambie, cada dataset se relee a los 3 min
+  const _opVerVisto = {};            // dataset -> versión de ops_meta (de su dominio) con la que se bajó por última vez
+  const _opTsVisto  = {};            // dataset -> Date.now() de la última bajada OK
+  let   _lastOpScopedTs = 0;
+  const OP_SCOPED_MIN_MS = 3000;     // piso propio de los refrescos automáticos (fan-out de stock)
+  function _opVistaActiva() { try { return (window.__whVistaActiva && window.__whVistaActiva()) || ''; } catch (_) { return ''; } }
+  // Datasets a bajar en un refresco AUTOMÁTICO: los de la vista activa cuyo dominio cambió (o sin dato de versión/caducados).
+  function _opPendientesAuto() {
+    const base = _OP_VISTA[_opVistaActiva()] || _OP_TODOS;
+    let ver = null;
+    try { ver = (typeof API !== 'undefined' && API.opsVersiones) ? API.opsVersiones() : null; } catch (_) {}
+    const ahora = Date.now();
+    return base.filter(k => {
+      if (!ver || !ver.ok) return true;                                   // sin versiones fiables => se baja (como antes)
+      if (_opTsVisto[k] == null || ahora - _opTsVisto[k] > _OP_SEGURIDAD_MS) return true;
+      const v = ver.v[_OP_DOM[k]];
+      return v === undefined || v !== _opVerVisto[k];
+    });
+  }
+
+  // forzar: true = ignora el piso de 15s. opts.auto = refresco automático (timer/realtime): solo la vista activa y solo
+  // lo que cambió. Las llamadas explícitas (sin opts) bajan los 6 datasets como siempre.
+  async function precargarOperacional(forzar = false, opts) {
     if (!navigator.onLine) return;
+    const auto = !!(opts && opts.auto);
+    // Una llamada explícita que llega mientras corre una automática (subconjunto) espera a que termine y luego baja todo.
+    if (!auto && _opInflight && _opInflightAuto) {
+      return _opInflight.then(() => precargarOperacional(forzar), () => precargarOperacional(forzar));
+    }
+    let dsAuto = null;
+    if (auto && !_opInflight) {
+      if (Date.now() - _lastOpScopedTs < OP_SCOPED_MIN_MS) return;
+      if (opts.respetaPiso && Date.now() - _lastOpTs < OP_MIN_MS) return;   // el timer respeta el piso de 15s
+      dsAuto = _opPendientesAuto();
+      if (!dsAuto.length) return;                                         // nada cambió para esta vista => 0 llamadas
+    }
     // [perf v2.13.242] Dedup in-flight: si ya hay una precarga operacional corriendo,
     // los callers concurrentes (nav rápido entre módulos + timer 60s + visibilitychange +
     // cada View.cargar) REUSAN esa promesa. Antes el guard `_opLoading` devolvía
     // undefined → el caller leía cache STALE y, peor, "saltar rápido" encolaba intentos.
     // Ahora coalescen en UNA descarga; sus .then leen el MISMO cache fresco.
     if (_opInflight) return _opInflight;
-    if (!forzar && Date.now() - _lastOpTs < OP_MIN_MS) return;
+    if (!auto && !forzar && Date.now() - _lastOpTs < OP_MIN_MS) return;
     _opLoading = true;
-    _lastOpTs  = Date.now();
+    if (auto) _lastOpScopedTs = Date.now(); else { _lastOpTs = Date.now(); _lastOpScopedTs = _lastOpTs; }
+    _opInflightAuto = auto;
+    // Versiones ANTES de bajar: si algo cambia durante la descarga, la próxima pasada lo detecta y lo relee.
+    const _verAntes = (() => { try { return (typeof API !== 'undefined' && API.opsVersiones) ? API.opsVersiones() : null; } catch (_) { return null; } })();
+    const _dsPedidos = auto ? dsAuto : _OP_TODOS;
     _opInflight = (async () => {
     try {
       // [BUG A · cutover] Pasar por API.descargarOperacional (no fetch crudo a GAS): así,
@@ -1199,10 +1250,15 @@ const OfflineManager = (() => {
       // si API no está cargada (orden de scripts / arranque temprano).
       // [CERO-GAS 2026-07-19] SOLO API (Supabase directo); el fetch crudo a GAS se eliminó.
       const r = (typeof API !== 'undefined' && API.descargarOperacional)
-        ? await API.descargarOperacional().catch(() => null)
+        ? await (auto ? API.descargarOperacional(dsAuto) : API.descargarOperacional()).catch(() => null)
         : null;
       if (!r?.ok) return;
       const d = r.data;
+      // [TANDA C] Marca versión/hora de lo bajado (solo con versiones fiables) para que el próximo ciclo lo salte si no cambió.
+      _dsPedidos.forEach(k => {
+        _opTsVisto[k] = Date.now();
+        if (_verAntes && _verAntes.ok) _opVerVisto[k] = _verAntes.v[_OP_DOM[k]]; else delete _opVerVisto[k];
+      });
       const changed = [];
 
       function _hayDiff(newArr, key) {
@@ -1293,7 +1349,7 @@ const OfflineManager = (() => {
         window.dispatchEvent(new CustomEvent('wh:data-refresh', { detail: { changed } }));
       }
     } catch(e) { console.warn('[Offline] Error en precarga operacional:', e); }
-    finally { _opLoading = false; _opInflight = null; }
+    finally { _opLoading = false; _opInflight = null; _opInflightAuto = false; }
     })();
     return _opInflight;
   }
@@ -1314,7 +1370,7 @@ const OfflineManager = (() => {
     // SOLO el delta (~42KB) cuando la versión sube. Aquí solo refrescamos lo operacional (guías/stock).
     _opRefreshTimer = setInterval(() => {
       if (document.hidden) return;     // [perf] no precargar con la pestaña oculta (el handler visible refresca al volver)
-      precargarOperacional();          // throttled internamente
+      precargarOperacional(false, { auto: true, respetaPiso: true });   // [TANDA C] solo lo que la vista activa necesita y cambió
     }, 60000);
   }
 
