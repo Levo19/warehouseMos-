@@ -1,1 +1,1 @@
-{"version":"2.13.607","build":"Carga mas liviana: el refresco automatico solo baja lo que la vista necesita y cambio, el catalogo se actualiza por cambios y no se borra al actualizar la app, reintentos con espera creciente."}
+{"version":"2.13.608","build":"Almacenamiento mas seguro: si el navegador se llena se liberan cachés ajenos regenerables antes de tocar tu trabajo, y si algo critico no se puede guardar aparece un aviso rojo."}
