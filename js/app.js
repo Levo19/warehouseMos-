@@ -17525,18 +17525,21 @@ const DespachoView = (() => {
   function _lsStartPanelSync() {
     if (_lsPanelTimer) return;
     _lsRefrescarPanel();
-    _lsPanelTimer = setInterval(() => _lsRefrescarPanel(), 15000);
+    _lsPanelTimer = setInterval(() => _lsRefrescarPanel(), 30000);   // [TANDA C] 15s→30s (+ dedup/cache 25s en API)
   }
   function _lsStopPanelSync() {
     if (_lsPanelTimer) { clearInterval(_lsPanelTimer); _lsPanelTimer = null; }
   }
+  let _lsPanelEnVuelo = false, _lsPanelRerun = false;   // [TANDA C] guarda en vuelo: ráfagas de acciones/timer no apilan lecturas
   function _lsRefrescarPanel() {
     if (document.hidden) return;   // [perf] no refrescar el panel con la pestaña oculta (se refresca al volver)
+    if (_lsPanelEnVuelo) { _lsPanelRerun = true; return; }   // pedido durante una lectura: 1 relectura al terminar
+    _lsPanelEnVuelo = true;
     API.getListasSombra({}).then(r => {
       if (!r || !r.ok) return;
       _lsPanelData = (r.data?.listas) || [];
       _lsRenderPanel();
-    }).catch(() => {});
+    }).catch(() => {}).then(() => { _lsPanelEnVuelo = false; if (_lsPanelRerun) { _lsPanelRerun = false; _lsRefrescarPanel(); } });
   }
   function _lsRenderPanel() {
     // [v2.13.16] Las listas sombra ahora se renderizan dentro del feed de

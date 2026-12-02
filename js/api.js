@@ -1251,8 +1251,13 @@ const API = (() => {
     }
     if (action === 'getListasSombra') {
       // Listas DISPONIBLE/EN_USO + completadas de HOY (TZ Lima). Réplica fiel de getListasSombra (GAS).
-      const out = await _sbRpcWH('leer_tabla_rls', { p_tabla: 'listas_sombra' });
-      if (!out || out.ok === false) throw new Error((out && out.error) || 'listas error');
+      // [TANDA C] Por _dedupRead: en vuelo compartida + cache 25s (no hay dominio en ops_meta para listas_sombra; ver
+      // docs/propuesta_1060_listas_sombra.sql). Una ESCRITURA propia vacía el cache (_invalidarLecturas) => lectura fresca.
+      const out = await _dedupRead('raw:listas_sombra', 25000, async () => {
+        const o = await _sbRpcWH('leer_tabla_rls', { p_tabla: 'listas_sombra' });
+        if (!o || o.ok === false) throw new Error((o && o.error) || 'listas error');
+        return o;
+      });
       const hoyMs = _diaLimaMs(new Date());
       const incluirCompletadas = !!params.incluirCompletadas;
       const rows = [];
