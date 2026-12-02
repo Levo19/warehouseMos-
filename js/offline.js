@@ -592,6 +592,8 @@ const OfflineManager = (() => {
   function _marcarNoGuardado(key, raw, v) {
     _pendCrit.set(key, { raw, v });
     _bannerNoGuardado(true);
+    // [1066] Telemetría: evento de cuota llena (escrituraSegura y guardar() pasan por aquí cuando una crítica no entra).
+    try { if (typeof window !== 'undefined' && window.StorageTele) window.StorageTele.cuota(); } catch (_) {}
     if (!_pendTimer) _pendTimer = setInterval(_reintentarPendientes, 30000);
   }
   // Escritura segura (app.js). Nunca lanza. Misma ruta para guardar críticos fuera de guardar().

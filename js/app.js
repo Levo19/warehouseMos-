@@ -1939,6 +1939,33 @@ const Session = (() => {
         }).catch(() => {});
       }, 1500);
     }
+
+    // [1066 · ALMACENAMIENTO FASE 2] Telemetría del almacenamiento (1/día + evento de cuota). Aditivo: no afecta el login.
+    _storageTeleIniciar();
+  }
+
+  // [1066 · ALMACENAMIENTO FASE 2] Módulo común MOS/assets/storage/telemetria-storage.js. RPC mos.reportar_storage
+  // con el JWT de WH (mint-wh, claim app=warehouseMos). La cola wh_queue puede ir comprimida (LZString): el conteo
+  // y su elemento más antiguo salen de OfflineManager.getQueue(). Solo lee; nunca lanza.
+  function _storageTeleIniciar() {
+    try {
+      if (!window.StorageTele || typeof API === 'undefined' || !API.rpcStorage) return;
+      let ver = '';
+      try { const s = document.querySelector('script[src*="js/app.js?v="]'); ver = s ? (s.getAttribute('src').split('?v=')[1] || '') : ''; } catch (_) {}
+      window.StorageTele.iniciar({
+        app: 'WH',
+        version: ver,
+        deviceId: () => { try { return _getDeviceIdWH(); } catch (_) { return ''; } },
+        rpc: (fn, p) => API.rpcStorage(fn, p),
+        colas: () => {
+          if (typeof OfflineManager === 'undefined' || !OfflineManager.getQueue) return null;
+          const q = (OfflineManager.getQueue() || []).filter(it => it && it.status !== 'synced');
+          let min = Infinity;
+          q.forEach(it => { const t = Number(it.ts); if (t > 0 && t < min) min = t; });
+          return { wh_queue: q.length, mas_antigua: isFinite(min) ? min : null };
+        }
+      });
+    } catch (_) {}
   }
 
   function _actualizarEstadoHeader({ online, pending, syncing }) {

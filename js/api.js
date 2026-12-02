@@ -3077,6 +3077,8 @@ const API = (() => {
     // [poller catálogo] versión monotónica del maestro (mos.catalogo_version, profile 'mos').
     // Devuelve Number; LANZA ante fallo (el poller lo captura y no toca el baseline).
     catalogoVersion:      ()     => _catalogoVersion(),
+    // [1066] Telemetría de almacenamiento (StorageTele): RPC mos.<fn>({p}) con el JWT de WH. Rechaza ante fallo.
+    rpcStorage:           (fn, p) => _sbRpcWH(fn, { p: p || {} }, 'mos', 8000),
     // [Realtime catálogo] Suscripción WebSocket a mos.catalogo_meta (UPDATE) → propagación ~0s.
     // ADITIVA: el poller de ~50s sigue como fallback. Singleton + carga defensiva (no rompe si falla).
     opsVersiones: () => _opsVersiones(),   // [TANDA C]
