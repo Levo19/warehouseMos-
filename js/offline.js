@@ -1730,6 +1730,8 @@ const OfflineManager = (() => {
     ajustes:     ['ajustes', 'stock'],
     auditorias:  ['auditorias', 'stock']
   };
+  // [SQL 1060] listas_sombra NO va aqui: no es dataset de precargarOperacional (lo lee el panel cada 15s via
+  // API.getListasSombra). Su salto por version vive en api.js (_dedupRead con dominio 'listas_sombra').
   const _OP_SIN_DOMINIO_MS = 55000;  // dominio propio inexistente: relee si pasaron >55s (el timer es de 60s)
   function _opVersDe(k, ver) { const o = {}; (_OP_DOM[k] || []).forEach(d => { o[d] = ver.v[d]; }); return o; }
   const _OP_VISTA  = {
