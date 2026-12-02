@@ -100,7 +100,7 @@ const OfflineManager = (() => {
   // reentrante-seguro (el guard _syncing evita solapes). No hace nada si la cola está vacía.
   setInterval(() => {
     if (!navigator.onLine || _syncing) return;
-    if (getQueue().some(i => i.status === 'pending' || (i.status === 'error' && _boVencido(i.localId)))) sincronizar(false, true);
+    if (getQueue().some(i => !i.permisoAgotado && (i.status === 'pending' || (i.status === 'error' && _boVencido(i.localId))))) sincronizar(false, true);
     // [2.13.604] Intenciones de deshacer pendientes (reintentos con backoff propio; no hace nada si no hay).
     else { try { _envDeshacerProcesar(); } catch (_) {} }
   }, 20000);
@@ -370,6 +370,8 @@ const OfflineManager = (() => {
     } catch (_) {}
   }
   const _FOTO_GC_MS = 7 * 864e5;
+  const PERMISO_MAX_MS = 48 * 3600 * 1000, PERMISO_MAX_INTENTOS = 50;
+  const PERMISO_MOTIVO = 'permiso denegado, revisar con el administrador';
 
   // Migración: ítems que ya tienen `fotoBase64` en la cola pasan a blob la primera vez. Si el blob no verifica,
   // el ítem queda como estaba (base64 en la cola): nunca se pierde una foto.
@@ -391,11 +393,17 @@ const OfflineManager = (() => {
     console.log('[Offline] ' + migrados.size + ' foto(s) de la cola pasadas a IndexedDB');
   }
   // GC de blobs. (1) Cuarentena vencida (>7 d): se borra. (2) Huérfanos (sin ítem en la cola) de más de 7 días: se
-  // borran, pero NO si la cola sale vacía (podría ser una lectura fallida de wh_queue, no una cola realmente vacía).
+  // borran, pero NO si wh_queue no se leyó bien (ausente, corrupta o con escritura pendiente); una cola leída como [] sí cuenta.
   async function _gcFotosHuerfanas() {
-    const cola = getQueue();
+    // Huérfanos solo si wh_queue se LEYÓ bien (existe, parsea y es un array; puede ser []). Clave ausente, corrupta o
+    // con escritura pendiente (disco desactualizado) = lectura dudosa → no se toca ningún huérfano.
+    let cola = [], colaOk = false;
+    try {
+      const raw = localStorage.getItem(KEYS.QUEUE);
+      const obj = raw ? _deserializar(raw) : null;
+      if (obj && Array.isArray(obj.data) && !_pendCrit.has(KEYS.QUEUE)) { cola = obj.data; colaOk = true; }
+    } catch (_) {}
     const refs = new Set(cola.map(i => i && i.params && i.params.fotoRef).filter(Boolean));
-    const colaVacia = !cola.length;
     const ahora = Date.now();
     const borrar = await _idbRun('blobs', 'readonly', (s, set) => {
       const out = []; const rq = s.openCursor();
@@ -403,7 +411,7 @@ const OfflineManager = (() => {
         const c = rq.result; if (!c) { set(out); return; }
         const v = c.value || {};
         if (v.cuarentena) { if (ahora - v.cuarentena > _FOTO_GC_MS) out.push(c.key); }
-        else if (!colaVacia && !refs.has(c.key) && (ahora - (v.ts || 0)) > _FOTO_GC_MS) out.push(c.key);
+        else if (colaOk && !refs.has(c.key) && (ahora - (v.ts || 0)) > _FOTO_GC_MS) out.push(c.key);
         c.continue();
       };
     });
@@ -1128,7 +1136,8 @@ const OfflineManager = (() => {
     const n = ((_bo.get(localId) || {}).n || 0) + 1;
     _bo.set(localId, { n, next: Date.now() + Math.min(_BO_BASE_MS * Math.pow(2, n - 1), _BO_MAX_MS) });
   }
-  function _actualizarItemQueue(localId, status, motivo) {
+  function _actualizarItemQueue(localId, status, extra) {
+    const _extra = typeof extra === 'string' ? { motivo: extra } : (extra || null);
     if (status === 'error') _boFalla(localId); else _bo.delete(localId);
     // [2.13.604] Al fijar el resultado se limpia la marca de "en vuelo" (enVueloTs): el envío ya terminó.
     // Lectura FRESCA (QA L2): otra pestaña (↺ Deshacer) pudo cambiar la cola durante el await del envío.
@@ -1136,7 +1145,7 @@ const OfflineManager = (() => {
     const queue = getQueue().map(i => {
       if (i.localId !== localId) return i;
       const { enVueloTs, ...resto } = i;
-      return motivo ? { ...resto, status, motivo } : { ...resto, status };
+      return _extra ? { ...resto, status, ..._extra } : { ...resto, status };
     });
     guardar(KEYS.QUEUE, queue);
   }
@@ -1518,7 +1527,7 @@ const OfflineManager = (() => {
     // los reintentábamos → quedaban infinitamente en la cola disparando
     // "X operaciones por sincronizar". Ahora reintentamos también los error.
     // [TANDA C] El drainer periódico (soloVencidos) salta los 'error' que aún están en su espera de backoff.
-    const queue = getQueue().filter(i => i.status === 'pending' || (i.status === 'error' && (!soloVencidos || _boVencido(i.localId))));
+    const queue = getQueue().filter(i => !i.permisoAgotado && (i.status === 'pending' || (i.status === 'error' && (!soloVencidos || _boVencido(i.localId)))));
     if (!queue.length) return;
     if (!soloVencidos) queue.forEach(i => _bo.delete(i.localId));   // [B3] sync explícito: reintenta ya y reinicia su backoff
 
@@ -1601,6 +1610,20 @@ const OfflineManager = (() => {
           try { console.warn('[cola] ítem descartado por rechazo definitivo del servidor:', item.action, item.localId, res.error); } catch (_) {}
           _actualizarItemQueue(item.localId, 'synced');
           if (item.params && item.params.fotoRef) fotoBlobCuarentena(item.params.fotoRef);   // [QA M2] rechazo definitivo: la foto se guarda 7 días, no se borra
+          continue;
+        }
+        // [2.13.609] 401/403 sostenido en un ítem con foto (transitorio por diseño): tras 48 h o 50 intentos deja de
+        // reintentarse, la foto pasa a cuarentena 7 días y el ítem queda en error VISIBLE con su motivo (nunca se borra).
+        if (res && !res.ok && res._permiso && item.params && item.params.fotoRef) {
+          const _n = (item.permisoN || 0) + 1, _desde = item.permisoDesde || Date.now();
+          if (_n > PERMISO_MAX_INTENTOS || Date.now() - _desde > PERMISO_MAX_MS) {
+            fotoBlobCuarentena(item.params.fotoRef);
+            _actualizarItemQueue(item.localId, 'error', { motivo: PERMISO_MOTIVO, permisoAgotado: true, permisoN: _n, permisoDesde: _desde });
+            try { window.dispatchEvent(new CustomEvent('wh:cola-permiso-denegado', { detail: { localId: item.localId, action: item.action } })); } catch (_) {}
+            try { if (typeof toast === 'function') toast('⚠ ' + PERMISO_MOTIVO, 'error', 8000); } catch (_) {}
+          } else {
+            _actualizarItemQueue(item.localId, 'error', { permisoN: _n, permisoDesde: _desde });
+          }
           continue;
         }
         _actualizarItemQueue(item.localId, (res && res.ok) ? 'synced' : 'error');

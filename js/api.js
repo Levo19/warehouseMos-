@@ -219,6 +219,8 @@ const API = (() => {
   // Devuelve {url} (original, full quality) + {preview} (render on-the-fly liviano para listas) + {path}.
   // [v2.13.540] `bucket` opcional (default 'wh-fotos'). La foto del CATÁLOGO va a 'producto-fotos' — el MISMO
   // bucket/carpeta que usa MOS — para que la foto se vea igual en MOS/ME/MosGo/WH sin duplicar backends.
+  // [2.13.609] Marca "hubo 401/403 en esta operación" (la leen post()/la cola para el tope de 48 h / 50 intentos).
+  let _permisoDenegadoTs = 0;
   async function _subirFotoStorage(tipo, id, base64, mime, nombreSeed, bucket) {
     const bkt = bucket || 'wh-fotos';
     const token = await _mintTokenWH();
@@ -267,6 +269,7 @@ const API = (() => {
       }
       // [400-loop fix] 4xx (≠429) = rechazo DEFINITIVO (RLS, mime no permitido, path inválido, payload).
       // Marcamos `.permanente` → post()/cola lo DESCARTAN (no loop infinito). 429 y 5xx/red = transitorio.
+      if (bodyCode === 401 || bodyCode === 403) _permisoDenegadoTs = Date.now();
       const err = new Error('storage upload ' + bodyCode + (body && body.message ? ': ' + body.message : ''));
       if (bodyCode >= 400 && bodyCode < 500 && bodyCode !== 429 && bodyCode !== 401 && bodyCode !== 403) err.permanente = true;   // [QA M2] 401/403 = token vencido: transitorio, reintenta con token nuevo
       throw err;
@@ -493,6 +496,7 @@ const API = (() => {
       // corre la función en una sola transacción que hace rollback ante error) →
       // es SEGURO que la cola descarte el ítem en vez de reintentarlo para siempre.
       // 408 (timeout) y 429 (rate limit) son transitorios → NO se marcan permanentes.
+      if (res.status === 401 || res.status === 403) _permisoDenegadoTs = Date.now();
       const e = new Error('rpc directo HTTP ' + res.status);
       e.status = res.status;
       e.permanente = (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 && res.status !== 401 && res.status !== 403);   // [QA M2] 401/403 transitorios
@@ -2697,6 +2701,7 @@ const API = (() => {
     if ((_whEscrituraDirecta() || _whImpresionDirecta() || _whLoteAdhesivoDirecto() || params._viaDirecta) && navigator.onLine) {
       _opsEnVuelo++; _emitOpsState();
       let timeoutDirecto = false, rechazoPermanente = false;
+      _permisoDenegadoTs = 0;
       // [FIX stale-tras-escritura] Un éxito directo MUTÓ datos en Supabase → invalidar el
       // micro-cache de lecturas ANTES de devolver, para que el refresh inmediato del front
       // (precargarOperacional(true)/getStock/getDashboard) lea FRESCO y el operador vea su
@@ -2704,6 +2709,7 @@ const API = (() => {
       try { const d = await _postDirecto(params); if (d) { _invalidarLecturas(); return d; } }
       catch (e) { timeoutDirecto = true; rechazoPermanente = !!(e && e.permanente); }
       finally { _opsEnVuelo--; _emitOpsState(); }
+      const _permiso = _permisoDenegadoTs > 0;   // 401/403 en este intento
       // [100x rollback-fix] Si llegamos acá con un ítem `_viaDirecta`, _postDirecto NO devolvió éxito
       // (devolvió null o lanzó). Ir a GAS NUNCA es seguro para estos ítems (duplicaría: GAS no comparte el
       // SYNC_LOG de Supabase). Lo dejamos en la cola para reintento DIRECTO posterior (sincronizar() lo verá
@@ -2712,7 +2718,7 @@ const API = (() => {
       // eternamente solo spamea la consola. _descartar:true → la cola lo da por terminado sin mandarlo a GAS.
       if (params._viaDirecta) {
         if (rechazoPermanente) return { ok: false, error: 'rechazo-directo', _descartar: true };
-        return { ok: false, error: timeoutDirecto ? 'timeout-directo' : 'no-routeable-directo', _retry: true };
+        return { ok: false, error: timeoutDirecto ? 'timeout-directo' : 'no-routeable-directo', _retry: true, _permiso: _permiso };
       }
       // [v2.13.240 · 400-loop fix] Rechazo PERMANENTE en el PRIMER intento (no `_viaDirecta`): un 4xx definitivo
       // de Storage (RLS/mime/path) NO commiteó nada (no hay riesgo de duplicado vía GAS, a diferencia de las RPC
@@ -2725,7 +2731,7 @@ const API = (() => {
         // refresh del front no sirva datos de hace <4s que omitan ese posible cambio.
         _invalidarLecturas();
         if (params.action === 'crearLoteAdhesivo') return _loteAdhesivoSinConexion();
-        if (params._fromQueue) return { ok: false, error: 'timeout-directo', _retry: true };
+        if (params._fromQueue) return { ok: false, error: 'timeout-directo', _retry: true, _permiso: _permiso };
         // [100x rollback-fix] La RPC PUDO commitear en Supabase y perderse la respuesta.
         // Sellamos la VÍA de reintento POR ÍTEM (no por flag global al sincronizar): este
         // item DEBE reintentarse SIEMPRE vía _postDirecto (idempotente por el id sembrado del
