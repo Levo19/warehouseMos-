@@ -4198,6 +4198,9 @@ const App = (() => {
   let todosProveedores = [];
 
   async function init() {
+    // [2.13.609 · FASE 1 almacenamiento] Catálogos TIER1 IDB → memoria ANTES del login y de las vistas (cargar() es
+    // síncrono). Nunca rechaza ni cuelga más de 5 s: si IDB falla, la app sigue con localStorage como siempre.
+    try { if (typeof OfflineManager !== 'undefined' && OfflineManager.hidratar) await OfflineManager.hidratar(); } catch (_) {}
     // [CERO-GAS 2026-07-19] restore de wh_gas_url + log "GAS URL activa" eliminados: la app
     // no tiene ningún transporte a GAS. Purga del residuo en equipos:
     try { localStorage.removeItem('wh_gas_url'); } catch(_) {}

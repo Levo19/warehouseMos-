@@ -150,11 +150,226 @@ const OfflineManager = (() => {
           localStorage.removeItem(k);
           borrados++;
         });
+        // [2.13.609] Los catálogos TIER1 ahora viven en IDB: mismo criterio (el catálogo sobrevive si el esquema coincide)
+        try {
+          const _borrarIdb = Array.from(_IDB_KEYS).filter(k => !(_schemaOk && PRESERVAR_CAT.test(k)));
+          if (_borrarIdb.length) { await _idbBorrarClaves(_borrarIdb); borrados += _borrarIdb.length; }
+        } catch (_) {}
         console.log('[Offline cleanup] ' + borrados + ' caches borrados · se regeneran en próxima precarga');
       }
       localStorage.setItem('wh_app_version', verActual);
     } catch(_){}
   })();
+
+  // ── [2.13.609 · FASE 1 almacenamiento] IndexedDB `wh_idb` ────────────────────────────────────────────
+  // MOS/ME/WH comparten ~5 MB de localStorage. Los catálogos TIER1 (cachés regenerables) y las fotos de la cola
+  // salen de ahí:
+  //   • store `kv`    → catálogos TIER1 ({data, ts}). cargar() sigue SÍNCRONO: sirve desde memoria (_kvMem), que
+  //                     hidratar() llena al arrancar. guardar() escribe en memoria y hace el put asíncrono.
+  //   • store `blobs` → fotos de la cola sin red (clave = localId del ítem). wh_queue solo lleva {fotoRef}.
+  // TIER0 (wh_queue, wh_sesion, wh_personal, wh_despacho_*, …) y TIER2 de trabajo se quedan en localStorage: el
+  // login sin internet NO depende de IDB. Si IDB no existe o falla, todo vuelve al flujo de localStorage de antes.
+  const _IDB_NAME = 'wh_idb', _IDB_VER = 1;
+  const _IDB_KEYS = new Set(['wh_productos','wh_stock','wh_proveedores','wh_ajustes','wh_auditorias_c','wh_ubicaciones',
+    'wh_equivalencias','wh_zonas','wh_impresoras','wh_pn','wh_config','wh_guias']);   // = _STORAGE_TIER1
+  const _IDB_HIDRATAR_MAX_MS = 5000;   // Safari a veces cuelga el open: pasado esto se sigue con localStorage
+  let _idb = null, _idbAbriendo = null;
+  let _idbOk = false;                  // true = hidratado y los TIER1 viven en IDB (guardar() hace put)
+  let _hidratando = null, _hidratarAbortada = false;
+  const _kvMem = new Map();            // key → { data, ts } (verdad síncrona de los catálogos TIER1)
+  let _kvBC = null;
+
+  function _idbAbrir() {
+    if (_idb) return Promise.resolve(_idb);
+    if (_idbAbriendo) return _idbAbriendo;
+    _idbAbriendo = new Promise(res => {
+      try {
+        if (typeof indexedDB === 'undefined' || !indexedDB) { res(null); return; }
+        const rq = indexedDB.open(_IDB_NAME, _IDB_VER);
+        rq.onupgradeneeded = () => {
+          const db = rq.result;
+          if (!db.objectStoreNames.contains('kv'))    db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs');
+        };
+        rq.onsuccess = () => {
+          const db = rq.result;
+          // iOS/Safari cierra la conexión sola (memoria, otra pestaña con upgrade): se descarta y se reabre luego
+          db.onversionchange = () => { try { db.close(); } catch (_) {} if (_idb === db) _idb = null; };
+          db.onclose = () => { if (_idb === db) _idb = null; };
+          _idb = db; res(db);
+        };
+        rq.onerror = () => res(null);
+        rq.onblocked = () => res(null);
+      } catch (_) { res(null); }
+    }).then(db => { _idbAbriendo = null; return db; });
+    return _idbAbriendo;
+  }
+
+  // Ejecuta fn(store, setRes) en una transacción y resuelve al completar. Ante InvalidStateError (Safari: conexión
+  // cerrada por el sistema) descarta la conexión y reintenta UNA vez con una nueva.
+  async function _idbRun(storeName, modo, fn) {
+    let ultimo = null;
+    for (let intento = 0; intento < 2; intento++) {
+      const db = await _idbAbrir();
+      if (!db) throw new Error('idb-no-disponible');
+      try {
+        return await new Promise((ok, ko) => {
+          let res;
+          const tx = db.transaction(storeName, modo);
+          tx.oncomplete = () => ok(res);
+          tx.onerror = () => ko(tx.error || new Error('idb-tx'));
+          tx.onabort = () => ko(tx.error || new Error('idb-abort'));
+          fn(tx.objectStore(storeName), v => { res = v; });
+        });
+      } catch (e) {
+        ultimo = e;
+        if (e && e.name === 'InvalidStateError') { try { if (_idb) _idb.close(); } catch (_) {} _idb = null; continue; }
+        throw e;
+      }
+    }
+    throw ultimo || new Error('idb-fallo');
+  }
+  const _idbGet = (st, k) => _idbRun(st, 'readonly', (s, set) => { const r = s.get(k); r.onsuccess = () => set(r.result); });
+  const _idbPut = (st, k, v) => _idbRun(st, 'readwrite', s => { s.put(v, k); });
+  const _idbDel = (st, k) => _idbRun(st, 'readwrite', s => { s.delete(k); });
+  const _idbGetMany = (st, keys) => _idbRun(st, 'readonly', (s, set) => {
+    const out = {}; let n = keys.length; if (!n) { set(out); return; }
+    keys.forEach(k => { const r = s.get(k); r.onsuccess = () => { if (r.result !== undefined) out[k] = r.result; if (--n === 0) set(out); }; });
+  });
+
+  // Aviso a otras pestañas (IDB no dispara el evento `storage`): releen la clave en su memoria.
+  function _kvAvisar(key) { try { if (_kvBC) _kvBC.postMessage({ key }); } catch (_) {} }
+
+  // Hidratación: IDB → memoria, con migración localStorage → IDB (copiar, VERIFICAR y recién ahí removeItem).
+  // Cualquier clave que no se pueda migrar se queda en localStorage y cargar() la sigue sirviendo de ahí.
+  async function _hidratarReal() {
+    const enIdb = await _idbGetMany('kv', Array.from(_IDB_KEYS));
+    for (const key of _IDB_KEYS) {
+      if (_hidratarAbortada) return false;   // venció el plazo: ya se siguió con localStorage, no mezclar
+      const idbVal = enIdb[key] && enIdb[key].data !== undefined ? enIdb[key] : null;
+      let lsObj = null, lsRaw = null;
+      try { lsRaw = localStorage.getItem(key); lsObj = lsRaw ? _deserializar(lsRaw) : null; } catch (_) {}
+      const lsValido = !!(lsObj && lsObj.data !== undefined && lsObj.data !== null);
+      if (lsValido && (!idbVal || (lsObj.ts || 0) > (idbVal.ts || 0))) {
+        // localStorage tiene lo más nuevo → copiar a IDB, releer y comparar antes de borrar
+        try {
+          await _idbPut('kv', key, { data: lsObj.data, ts: lsObj.ts || Date.now() });
+          const chk = await _idbGet('kv', key);
+          if (chk && chk.ts === (lsObj.ts || chk.ts) && _mismaForma(chk.data, lsObj.data)) {
+            _kvMem.set(key, chk);
+            try { localStorage.removeItem(key); } catch (_) {}
+          }   // si no verifica: queda en localStorage (cargar() lo sirve de ahí)
+        } catch (_) {}
+        continue;
+      }
+      if (idbVal) {
+        _kvMem.set(key, idbVal);
+        if (lsRaw) { try { localStorage.removeItem(key); } catch (_) {} }   // copia vieja de localStorage: IDB ya es más nuevo
+      }
+    }
+    if (_hidratarAbortada) return false;
+    _idbOk = true;
+    try {
+      if (typeof BroadcastChannel !== 'undefined' && !_kvBC) {
+        _kvBC = new BroadcastChannel('wh_idb_kv');
+        _kvBC.onmessage = (ev) => {
+          const k = ev && ev.data && ev.data.key;
+          if (!k || !_IDB_KEYS.has(k)) return;
+          _idbGet('kv', k).then(v => { if (v && v.data !== undefined) _kvMem.set(k, v); else _kvMem.delete(k); _invalidarParseCache(k); }).catch(() => {});
+        };
+      }
+    } catch (_) {}
+    try { await _migrarFotosCola(); } catch (e) { console.warn('[Offline] migrar fotos de la cola:', e); }
+    try { await _gcFotosHuerfanas(); } catch (_) {}
+    return true;
+  }
+  function _mismaForma(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length;
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch (_) { return false; }
+  }
+
+  // Lo llama el arranque (app.js) y ESPERA: antes del login y de las vistas los catálogos ya están en memoria.
+  // Nunca rechaza ni cuelga: si IDB falla o tarda, devuelve false y la app sigue con localStorage como siempre.
+  function hidratar() {
+    if (!_hidratando) {
+      let t;
+      _hidratando = Promise.race([
+        _hidratarReal().catch(e => { console.warn('[Offline] IDB no disponible, sigo con localStorage:', e && e.name); return false; }),
+        new Promise(r => { t = setTimeout(() => { _hidratarAbortada = true; r(false); }, _IDB_HIDRATAR_MAX_MS); })
+      ]).then(ok => { clearTimeout(t); if (!ok) _idbOk = false; return ok; });
+    }
+    return _hidratando;
+  }
+
+  // Borra claves TIER1 de IDB y de memoria (cleanup por cambio de versión).
+  async function _idbBorrarClaves(keys) {
+    keys.forEach(k => { _kvMem.delete(k); _invalidarParseCache(k); });
+    for (const k of keys) { try { await _idbDel('kv', k); } catch (_) {} }
+  }
+
+  // ── Fotos de la cola como Blob (store `blobs`, clave = localId del ítem) ──
+  function _b64ABlob(b64, mime) {
+    const bin = atob(b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    return new Blob([u8], { type: mime || 'image/jpeg' });
+  }
+  async function _blobAB64(blob) {
+    const buf = blob.arrayBuffer ? await blob.arrayBuffer() : await new Promise((ok, ko) => {
+      const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.onerror = () => ko(fr.error); fr.readAsArrayBuffer(blob);
+    });
+    const u8 = new Uint8Array(buf); let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  // true solo si el blob quedó guardado Y se pudo releer con el mismo tamaño (Safari a veces pierde blobs).
+  async function fotoBlobGuardar(localId, b64, mime) {
+    try {
+      if (!localId || !b64 || typeof b64 !== 'string') return false;
+      const blob = _b64ABlob(b64, mime);
+      await _idbPut('blobs', String(localId), { blob, mime: blob.type, ts: Date.now() });
+      const chk = await _idbGet('blobs', String(localId));
+      return !!(chk && chk.blob && chk.blob.size === blob.size && blob.size > 0);
+    } catch (_) { return false; }
+  }
+  // → { b64, mime } o null si no está (el llamador deja el ítem en error visible, nunca lo descarta)
+  async function fotoBlobLeer(localId) {
+    try {
+      const r = await _idbGet('blobs', String(localId));
+      if (!r || !r.blob) return null;
+      return { b64: await _blobAB64(r.blob), mime: r.mime || r.blob.type || 'image/jpeg' };
+    } catch (_) { return null; }
+  }
+  async function fotoBlobBorrar(localId) { try { await _idbDel('blobs', String(localId)); } catch (_) {} }
+
+  // Migración: ítems que ya tienen `fotoBase64` en la cola pasan a blob la primera vez. Si el blob no verifica,
+  // el ítem queda como estaba (base64 en la cola): nunca se pierde una foto.
+  async function _migrarFotosCola() {
+    const migrados = new Set();
+    for (const it of getQueue()) {
+      const p = it && it.params;
+      if (p && it.localId && typeof p.fotoBase64 === 'string' && p.fotoBase64 && !p.fotoRef) {
+        if (await fotoBlobGuardar(it.localId, p.fotoBase64, p.mimeType)) migrados.add(it.localId);
+      }
+    }
+    if (!migrados.size) return;
+    _invalidarParseCache(KEYS.QUEUE);   // lectura fresca: la cola pudo cambiar durante los await
+    guardar(KEYS.QUEUE, getQueue().map(it => {
+      if (!it || !migrados.has(it.localId) || !it.params || !it.params.fotoBase64) return it;
+      const { fotoBase64, ...resto } = it.params;
+      return { ...it, params: { ...resto, fotoRef: it.localId } };
+    }));
+    console.log('[Offline] ' + migrados.size + ' foto(s) de la cola pasadas a IndexedDB');
+  }
+  // Blobs sin ítem en la cola (p. ej. encolar() falló por cuota después de guardar el blob) y de más de 1 día.
+  async function _gcFotosHuerfanas() {
+    const refs = new Set(getQueue().map(i => i && i.params && i.params.fotoRef).filter(Boolean));
+    const viejos = await _idbRun('blobs', 'readonly', (s, set) => {
+      const out = []; const rq = s.openCursor();
+      rq.onsuccess = () => { const c = rq.result; if (!c) { set(out); return; } if (!refs.has(c.key) && c.value && (Date.now() - (c.value.ts || 0)) > 864e5) out.push(c.key); c.continue(); };
+    });
+    for (const k of (viejos || [])) await fotoBlobBorrar(k);
+  }
 
   // ── Cache helpers ─────────────────────────────────────────
   // [v2.13.102] Compresión LZ-String para entradas grandes (>50KB) +
@@ -347,7 +562,26 @@ const OfflineManager = (() => {
     _limpiarCacheParseo(key);
   }
 
+  // [2.13.609] Catálogos TIER1: memoria al instante + put asíncrono a IDB. Si el put falla, ese dato cae al flujo de
+  // localStorage de siempre (con su desalojo) y la sesión sigue sin IDB. TIER0/TIER2 van directo a localStorage.
   function guardar(key, data) {
+    if (!(_idbOk && _IDB_KEYS.has(key))) return _guardarLS(key, data);
+    _invalidarParseCache(key);
+    _memFallback.set(key, data);
+    _nuevaVersion(key);
+    const entry = { data, ts: Date.now() };
+    _kvMem.set(key, entry);
+    _idbPut('kv', key, entry).then(() => {
+      try { if (localStorage.getItem(key) !== null) localStorage.removeItem(key); } catch (_) {}   // resto viejo ya cubierto por IDB
+      _kvAvisar(key);
+    }).catch(() => {
+      // Solo si esta escritura sigue siendo la vigente: si otra más nueva ya la reemplazó, no se pisa.
+      if (_kvMem.get(key) === entry) { _idbOk = false; _guardarLS(key, data); }
+    });
+  }
+
+  function _guardarLS(key, data) {
+    _kvMem.delete(key);   // lo último escrito vive en localStorage: la memoria de IDB ya no manda para esta clave
     // [v2.13.110] Invalidar cache de parseo ANTES de escribir — garantiza
     // que cualquier read concurrente que ocurra entre la invalidación y
     // el setItem caiga al miss y refresque.
@@ -504,6 +738,8 @@ const OfflineManager = (() => {
     // versión VIEJA). Se devuelve SIEMPRE antes que el cache de parseo y que el disco, para que el siguiente
     // encolar() construya sobre la cola completa y no pierda el ítem que no cupo.
     if (_pendCrit.has(key) && _memFallback.has(key)) return _memFallback.get(key);
+    // [2.13.609] Catálogo TIER1 hidratado desde IDB: memoria (síncrono). Sin entrada → flujo de localStorage de antes.
+    if (_IDB_KEYS.has(key) && _kvMem.has(key)) return _kvMem.get(key).data;
     // 1. Hit en cache de parseo
     const cached = _parseCache.get(key);
     if (cached && (Date.now() - cached.ts) < _PARSE_TTL_MS) {
@@ -845,7 +1081,7 @@ const OfflineManager = (() => {
     const n = ((_bo.get(localId) || {}).n || 0) + 1;
     _bo.set(localId, { n, next: Date.now() + Math.min(_BO_BASE_MS * Math.pow(2, n - 1), _BO_MAX_MS) });
   }
-  function _actualizarItemQueue(localId, status) {
+  function _actualizarItemQueue(localId, status, motivo) {
     if (status === 'error') _boFalla(localId); else _bo.delete(localId);
     // [2.13.604] Al fijar el resultado se limpia la marca de "en vuelo" (enVueloTs): el envío ya terminó.
     // Lectura FRESCA (QA L2): otra pestaña (↺ Deshacer) pudo cambiar la cola durante el await del envío.
@@ -853,7 +1089,7 @@ const OfflineManager = (() => {
     const queue = getQueue().map(i => {
       if (i.localId !== localId) return i;
       const { enVueloTs, ...resto } = i;
-      return { ...resto, status };
+      return motivo ? { ...resto, status, motivo } : { ...resto, status };
     });
     guardar(KEYS.QUEUE, queue);
   }
@@ -1228,6 +1464,8 @@ const OfflineManager = (() => {
   // ── Sincronización ────────────────────────────────────────
   async function sincronizar(_x, soloVencidos) {
     if (!navigator.onLine || _syncing) return;
+    if (_hidratando) { try { await _hidratando; } catch (_) {} }   // [2.13.609] la migración de fotos de la cola termina antes de drenar
+    if (_syncing) return;
     // [Fix v2.9.1] Antes solo procesábamos status='pending'. Pero
     // limpiarSincronizados() preservaba items con status='error' y nunca
     // los reintentábamos → quedaban infinitamente en la cola disparando
@@ -1282,8 +1520,23 @@ const OfflineManager = (() => {
             _enVueloLocalId = item.localId;
             try { guardar(KEYS.QUEUE, getQueue().map(i => i.localId === item.localId ? { ...i, enVueloTs: Date.now() } : i)); } catch (_) {}
           }
+          // [2.13.609] Foto en IDB: se lee el blob y se arma el mismo payload de siempre. Si NO está, el ítem queda en
+          // 'error' visible (jamás se descarta ni se envía sin foto) y se reintenta con el backoff normal.
+          let _paramsEnvio = item.params;
+          if (_paramsEnvio && _paramsEnvio.fotoRef) {
+            const _f = await fotoBlobLeer(_paramsEnvio.fotoRef);
+            if (!_f) {
+              console.error('[cola] foto no encontrada en IndexedDB:', item.action, item.localId);
+              _actualizarItemQueue(item.localId, 'error', 'foto-no-encontrada');
+              try { window.dispatchEvent(new CustomEvent('wh:cola-foto-faltante', { detail: { localId: item.localId, action: item.action } })); } catch (_) {}
+              try { if (typeof toast === 'function') toast('⚠ Una foto pendiente no se encontró en el equipo. Quedó en la cola con error: no se descartó.', 'error', 8000); } catch (_) {}
+              continue;
+            }
+            const { fotoRef, ...resto } = _paramsEnvio;
+            _paramsEnvio = { ...resto, fotoBase64: _f.b64, mimeType: resto.mimeType || _f.mime };
+          }
           enviado = true;
-          res = await API._postCola(item.params);
+          res = await API._postCola(_paramsEnvio);
         } else {
           // [CERO-GAS Rep#1] Ítem legacy SIN sello _viaDirecta. En prod NO existe (todo se sella al encolar bajo
           // escritura directa, que está permanentemente ON). Antes se replayaba a GAS (window.WH_CONFIG.gasUrl);
@@ -1300,9 +1553,11 @@ const OfflineManager = (() => {
         if (res && res._descartar) {
           try { console.warn('[cola] ítem descartado por rechazo definitivo del servidor:', item.action, item.localId, res.error); } catch (_) {}
           _actualizarItemQueue(item.localId, 'synced');
+          if (item.params && item.params.fotoRef) fotoBlobBorrar(item.params.fotoRef);   // [2.13.609] terminado: el blob ya no hace falta
           continue;
         }
         _actualizarItemQueue(item.localId, (res && res.ok) ? 'synced' : 'error');
+        if (res && res.ok && item.params && item.params.fotoRef) fotoBlobBorrar(item.params.fotoRef);   // [2.13.609] el servidor confirmó
         if (res && res.ok && item.action === 'registrarEnvasado') {
           huboEnvasado = true;
           // [2.13.603] El envasado (clave ENV-…) quedó confirmado en el servidor: si esperaba adhesivos, se marca
@@ -1855,6 +2110,7 @@ const OfflineManager = (() => {
 
   return {
     precargar, sincronizar, encolar, getQueue,
+    hidratar, fotoBlobGuardar, fotoBlobLeer, fotoBlobBorrar,   // [2.13.609 · FASE 1 almacenamiento]
     _liberarAjenosRegenerables, escrituraSegura, quitarSeguro,
     validarPinLocal, onStatusChange,
     _guardarPersonalConPin,
