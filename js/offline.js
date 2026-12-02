@@ -249,6 +249,19 @@ const OfflineManager = (() => {
     if (typeof EspejoCola !== 'undefined' && typeof indexedDB !== 'undefined') {
       _espejo = EspejoCola.crear({
         claves: _ESPEJO_CLAVES,
+        timeoutMs: 2000,   // [B2] tope PROPIO del espejo (el catálogo conserva su plazo de 5 s)
+        // [M1] Trabajo en curso del operador: si localStorage está vacío NO se restaura a ciegas (una pestaña vieja pudo cerrarlo
+        // a propósito → resucitaría un pickup ya despachado). Se ofrece. wh_queue sí va directo (idempotente por localId).
+        confirmar: ['wh_despacho_pickup_activo', 'wh_despacho_cart', 'wh_lista_sombra'],
+        // [B1] Si encolar() corrió antes de terminar la restauración con localStorage perdido: se unen por localId, sin perder ítems.
+        fusionar: (k, cur, esp) => {
+          if (k !== KEYS.QUEUE) return null;
+          const a = _deserializar(cur), b = _deserializar(esp);
+          const ca = a && Array.isArray(a.data) ? a.data : [], cb = b && Array.isArray(b.data) ? b.data : null;
+          if (!cb) return null;
+          const ya = new Set(ca.map(i => i && i.localId));
+          return _serializar({ data: cb.filter(i => i && !ya.has(i.localId)).concat(ca), ts: Date.now() });
+        },
         idb: { get: (k) => _idbGet('kv', k), put: (k, v) => _idbPut('kv', k, v) },
         log: (...a) => { try { console.warn(...a); } catch (_) {} },
         // Restaurar usa la MISMA ruta segura que el resto (desalojo + banner + reintento); wh_queue que no cupo se sirve de memoria
@@ -319,6 +332,7 @@ const OfflineManager = (() => {
         };
       }
     } catch (_) {}
+    try { if (_espejoP) await _espejoP; } catch (_) {}   // [FASE 3] la cola restaurada se lee DESPUÉS del espejo (tope propio de 2 s)
     try { await _migrarFotosCola(); } catch (e) { console.warn('[Offline] migrar fotos de la cola:', e); }
     try { await _gcFotosHuerfanas(); } catch (_) {}
     // [QA M1] IDB respondió DESPUÉS del plazo: lo leído se aprovecha y la UI se repinta con ello.
@@ -336,12 +350,37 @@ const OfflineManager = (() => {
   // Nunca rechaza ni cuelga: si IDB falla o tarda, devuelve false y la app sigue con localStorage como siempre.
   // [FASE 3] Espejo → localStorage ANTES de cualquier lectura de cola (la migración de fotos y el drenado leen wh_queue).
   // Nunca rechaza: tope propio de 3 s; si IDB falla, no se hace nada.
+  let _espejoP = null;
   function _espejoHidratar() {
     if (!_espejo) return Promise.resolve(null);
-    return _espejo.hidratar().catch(() => null);
+    return _espejo.hidratar().then(r => { try { if (r && r.ofrecidas && r.ofrecidas.length) _espejoOfrecer(r.ofrecidas); } catch (_) {} return r; }).catch(() => null);
+  }
+  // [M1] Aviso discreto (DOM puro, sin diálogos nativos): el operador decide. Recuperar solo escribe claves que SIGUEN vacías.
+  function _espejoOfrecer(lista) {
+    if (typeof document === 'undefined') return;
+    const nombres = { wh_despacho_pickup_activo: 'un pickup en curso', wh_despacho_cart: 'un carrito de despacho', wh_lista_sombra: 'una lista sombra' };
+    const montar = () => {
+      if (document.getElementById('wh-espejo-oferta') || !document.body) return;
+      const d = document.createElement('div');
+      d.id = 'wh-espejo-oferta'; d.setAttribute('role', 'alertdialog');
+      d.style.cssText = 'position:fixed;left:8px;right:8px;bottom:12px;z-index:2147483646;background:#1e293b;color:#fff;border-radius:12px;padding:12px;font:600 14px/1.3 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.5);display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+      const t = document.createElement('span'); t.style.flex = '1 1 200px';
+      t.textContent = 'Se encontró trabajo sin terminar (' + lista.map(x => nombres[x.clave] || x.clave).join(', ') + '). ¿Recuperarlo?';
+      const mk = (txt, bg) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = txt; b.style.cssText = 'border:0;border-radius:8px;padding:10px 14px;font:700 14px system-ui,sans-serif;color:#fff;background:' + bg; return b; };
+      const ok = mk('Recuperar', '#16a34a'), no = mk('Descartar', '#64748b');
+      ok.onclick = () => {
+        let n = 0;
+        lista.forEach(x => { try { if (localStorage.getItem(x.clave) === null && escrituraSegura(x.clave, x.valor)) n++; } catch (_) {} });
+        d.remove(); if (n) setTimeout(() => { try { location.reload(); } catch (_) {} }, 150);
+      };
+      no.onclick = () => { lista.forEach(x => { try { if (localStorage.getItem(x.clave) === null) quitarSeguro(x.clave); } catch (_) {} }); d.remove(); };
+      d.appendChild(t); d.appendChild(ok); d.appendChild(no); document.body.appendChild(d);
+    };
+    if (document.body) montar(); else document.addEventListener('DOMContentLoaded', montar, { once: true });
   }
   function hidratar() {
     if (!_hidratando) {
+      _espejoP = _espejoHidratar();   // [B2] en paralelo al catálogo, con su propio tope; no consume el plazo de 5 s
       let t;
       const _avisoSinCatalogo = () => {
         try {
@@ -350,7 +389,7 @@ const OfflineManager = (() => {
         } catch (_) {}
       };
       _hidratando = Promise.race([
-        _espejoHidratar().then(() => _hidratarReal()).catch(e => { console.warn('[Offline] IDB no disponible, sigo con localStorage:', e && e.name); return false; }),
+        _hidratarReal().catch(e => { console.warn('[Offline] IDB no disponible, sigo con localStorage:', e && e.name); return false; }),
         new Promise(r => { t = setTimeout(() => { _hidratarTardia = true; r(false); }, _IDB_HIDRATAR_MAX_MS); })
       ]).then(ok => {
         clearTimeout(t); _hidratFin = true;
