@@ -133,14 +133,18 @@
     var d=new Date(p[0],p[1]-1,p[2],12);
     return dias[d.getDay()]+' '+p[2]+'/'+p[1]+'/'+p[0];
   }
+  var _enVuelo = false;   // [TANDA C] guarda en vuelo + pausa con la pestaña oculta
   function cargar(){
+    if (document.hidden || _enVuelo) return;
+    _enVuelo = true;
     fetch(SB+'/rest/v1/rpc/reporte_cargadores_dia', {
       method:'POST', headers:{'apikey':ANON,'Authorization':'Bearer '+ANON,'Content-Type':'application/json'},
       body: JSON.stringify({ p_fecha: FECHA || null })
     }).then(function(r){ return r.json(); }).then(function(d){
       if(d && d.ok){ render(d); _lastTs = Date.now(); }
-    }).catch(function(){});
+    }).catch(function(){}).then(function(){ _enVuelo = false; });
   }
+  document.addEventListener('visibilitychange', function(){ if(!document.hidden && Date.now()-_lastTs > 20000) cargar(); });
   function tick(){
     var s = Math.round((Date.now()-_lastTs)/1000);
     document.getElementById('hace').textContent = s<5?'ahora':('hace '+s+'s');

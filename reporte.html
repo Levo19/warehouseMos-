@@ -180,13 +180,23 @@ async function init() {
 
 // ── Refresh ───────────────────────────────────────────────────
 function startRefresh() { _tick = REFRESH_SEC; updateFooter(); clearInterval(_timer); _timer = setInterval(onTick, 1000); }
-async function onTick() {
-  _tick--; updateFooter();
-  if (_tick > 0) return;
-  _tick = REFRESH_SEC;
+// [TANDA C] Con la pestaña oculta no se consulta (el contador queda en 1 y al volver a ver se refresca al instante);
+// guarda en vuelo para no apilar consultas si la red va lenta.
+let _enVuelo = false;
+async function refrescarAhora() {
+  if (_enVuelo) return;
+  _enVuelo = true; _tick = REFRESH_SEC;
   try { const data = await fetchData(); const changed = diff(_last, data); _last = data; render(data, changed); if (changed.length) showUpdToast(changed.length); }
   catch(e) {}
+  finally { _enVuelo = false; }
 }
+async function onTick() {
+  if (document.hidden) { _tick = 1; return; }
+  _tick--; updateFooter();
+  if (_tick > 0) return;
+  refrescarAhora();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && _last && _tick <= 1) refrescarAhora(); });
 function updateFooter() {
   document.getElementById('progressBar').style.width = ((_tick/REFRESH_SEC)*100) + '%';
   const ago = REFRESH_SEC - _tick;
