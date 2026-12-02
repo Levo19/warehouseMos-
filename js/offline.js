@@ -1262,7 +1262,7 @@ const OfflineManager = (() => {
   // aplicar) el dataset se refresca como antes (cada ~60s, nunca a 180s); cuando existe, se salta si ninguno cambió.
   const _OP_DOM    = {
     guias:       ['guias'],
-    detalles:    ['detalles', 'guias', 'stock'],
+    detalles:    ['detalles', 'guias'],
     preingresos: ['preingresos'],
     stock:       ['stock'],
     ajustes:     ['ajustes', 'stock'],

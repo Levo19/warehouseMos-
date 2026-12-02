@@ -17530,7 +17530,7 @@ const DespachoView = (() => {
   function _lsStartPanelSync() {
     if (_lsPanelTimer) return;
     _lsRefrescarPanel();
-    _lsPanelTimer = setInterval(() => _lsRefrescarPanel(), 15000);   // [TANDA C] 15s (como antes); el cache de API es <=15s
+    _lsPanelTimer = setInterval(() => _lsRefrescarPanel(), 15000);   // [TANDA C] 15s (como antes); el cache de API es 10s
   }
   function _lsStopPanelSync() {
     if (_lsPanelTimer) { clearInterval(_lsPanelTimer); _lsPanelTimer = null; }
