@@ -1098,6 +1098,7 @@ const OfflineManager = (() => {
     // [TANDA C] El drainer periódico (soloVencidos) salta los 'error' que aún están en su espera de backoff.
     const queue = getQueue().filter(i => i.status === 'pending' || (i.status === 'error' && (!soloVencidos || _boVencido(i.localId))));
     if (!queue.length) return;
+    if (!soloVencidos) queue.forEach(i => _bo.delete(i.localId));   // [B3] sync explícito: reintenta ya y reinicia su backoff
 
     _syncing = true;
     _notificar();
@@ -1257,7 +1258,18 @@ const OfflineManager = (() => {
   // Vistas no listadas => todos (conservador). Las llamadas explícitas (navegar, tras escribir, 🔄) siguen bajando todo.
   // dataset -> dominio de wh.ops_meta que lo invalida (ajustes/auditorías cambian junto al stock).
   const _OP_TODOS  = ['guias', 'detalles', 'preingresos', 'ajustes', 'auditorias', 'stock'];
-  const _OP_DOM    = { guias: 'guias', detalles: 'guias', preingresos: 'preingresos', stock: 'stock', ajustes: 'stock', auditorias: 'stock' };
+  // Dominios que invalidan cada dataset; el PRIMERO es el propio. Si el propio aún NO existe en ops_meta (SQL 1061 sin
+  // aplicar) el dataset se refresca como antes (cada ~60s, nunca a 180s); cuando existe, se salta si ninguno cambió.
+  const _OP_DOM    = {
+    guias:       ['guias'],
+    detalles:    ['detalles', 'guias', 'stock'],
+    preingresos: ['preingresos'],
+    stock:       ['stock'],
+    ajustes:     ['ajustes', 'stock'],
+    auditorias:  ['auditorias', 'stock']
+  };
+  const _OP_SIN_DOMINIO_MS = 55000;  // dominio propio inexistente: relee si pasaron >55s (el timer es de 60s)
+  function _opVersDe(k, ver) { const o = {}; (_OP_DOM[k] || []).forEach(d => { o[d] = ver.v[d]; }); return o; }
   const _OP_VISTA  = {
     despacho:    ['guias', 'stock'],
     guias:       ['guias', 'detalles', 'stock'],
@@ -1272,17 +1284,30 @@ const OfflineManager = (() => {
   const OP_SCOPED_MIN_MS = 3000;     // piso propio de los refrescos automáticos (fan-out de stock)
   function _opVistaActiva() { try { return (window.__whVistaActiva && window.__whVistaActiva()) || ''; } catch (_) { return ''; } }
   // Datasets a bajar en un refresco AUTOMÁTICO: los de la vista activa cuyo dominio cambió (o sin dato de versión/caducados).
-  function _opPendientesAuto() {
+  function _opPendientesAuto(soloVersion) {
     const base = _OP_VISTA[_opVistaActiva()] || _OP_TODOS;
     let ver = null;
     try { ver = (typeof API !== 'undefined' && API.opsVersiones) ? API.opsVersiones() : null; } catch (_) {}
     const ahora = Date.now();
     return base.filter(k => {
-      if (!ver || !ver.ok) return true;                                   // sin versiones fiables => se baja (como antes)
-      if (_opTsVisto[k] == null || ahora - _opTsVisto[k] > _OP_SEGURIDAD_MS) return true;
-      const v = ver.v[_OP_DOM[k]];
-      return v === undefined || v !== _opVerVisto[k];
+      if (!ver || !ver.ok) return !soloVersion;                           // sin versiones fiables => se baja (como antes)
+      const visto = _opVerVisto[k];
+      if (_opTsVisto[k] == null || !visto) return true;
+      const edad = ahora - _opTsVisto[k];
+      if (ver.v[_OP_DOM[k][0]] === undefined) return soloVersion ? false : edad > _OP_SIN_DOMINIO_MS;   // dominio propio inexistente
+      if (!soloVersion && edad > _OP_SEGURIDAD_MS) return true;
+      return _OP_DOM[k].some(d => ver.v[d] !== visto[d]);
     });
+  }
+
+  // [M1] Un único reintento automático agendado: el piso de 3s o una descarga en vuelo no pierden el evento.
+  let _opRetryT = null;
+  function _opAgendarAuto(ms) {
+    if (_opRetryT) return;
+    _opRetryT = setTimeout(() => {
+      _opRetryT = null;
+      try { precargarOperacional(false, { auto: true }); } catch (_) {}
+    }, Math.max(300, ms) + Math.floor(Math.random() * 300));
   }
 
   // forzar: true = ignora el piso de 15s. opts.auto = refresco automático (timer/realtime): solo la vista activa y solo
@@ -1295,8 +1320,9 @@ const OfflineManager = (() => {
       return _opInflight.then(() => precargarOperacional(forzar), () => precargarOperacional(forzar));
     }
     let dsAuto = null;
+    if (auto && _opInflight) _opAgendarAuto(OP_SCOPED_MIN_MS);   // [M1] pedido durante una descarga: 1 pasada luego
     if (auto && !_opInflight) {
-      if (Date.now() - _lastOpScopedTs < OP_SCOPED_MIN_MS) return;
+      if (Date.now() - _lastOpScopedTs < OP_SCOPED_MIN_MS) { _opAgendarAuto(OP_SCOPED_MIN_MS - (Date.now() - _lastOpScopedTs) + 50); return; }
       if (opts.respetaPiso && Date.now() - _lastOpTs < OP_MIN_MS) return;   // el timer respeta el piso de 15s
       dsAuto = _opPendientesAuto();
       if (!dsAuto.length) return;                                         // nada cambió para esta vista => 0 llamadas
@@ -1314,6 +1340,7 @@ const OfflineManager = (() => {
     // Versiones ANTES de bajar: si algo cambia durante la descarga, la próxima pasada lo detecta y lo relee.
     const _verAntes = (() => { try { return (typeof API !== 'undefined' && API.opsVersiones) ? API.opsVersiones() : null; } catch (_) { return null; } })();
     const _dsPedidos = auto ? dsAuto : _OP_TODOS;
+    let _okMarca = false;   // [M1] solo se re-evalúa tras una descarga EXITOSA (si falló no se encadena)
     _opInflight = (async () => {
     try {
       // [BUG A · cutover] Pasar por API.descargarOperacional (no fetch crudo a GAS): así,
@@ -1328,9 +1355,10 @@ const OfflineManager = (() => {
       if (!r?.ok) return;
       const d = r.data;
       // [TANDA C] Marca versión/hora de lo bajado (solo con versiones fiables) para que el próximo ciclo lo salte si no cambió.
+      _okMarca = true;
       _dsPedidos.forEach(k => {
         _opTsVisto[k] = Date.now();
-        if (_verAntes && _verAntes.ok) _opVerVisto[k] = _verAntes.v[_OP_DOM[k]]; else delete _opVerVisto[k];
+        if (_verAntes && _verAntes.ok) _opVerVisto[k] = _opVersDe(k, _verAntes); else delete _opVerVisto[k];
       });
       const changed = [];
 
@@ -1422,7 +1450,11 @@ const OfflineManager = (() => {
         window.dispatchEvent(new CustomEvent('wh:data-refresh', { detail: { changed } }));
       }
     } catch(e) { console.warn('[Offline] Error en precarga operacional:', e); }
-    finally { _opLoading = false; _opInflight = null; _opInflightAuto = false; }
+    finally {
+      _opLoading = false; _opInflight = null; _opInflightAuto = false;
+      // [M1] Si mientras bajaba cambió algún dominio de la vista (versión != la anotada al empezar), otra pasada.
+      try { if (_okMarca && _opPendientesAuto(true).length) _opAgendarAuto(OP_SCOPED_MIN_MS); } catch (_) {}
+    }
     })();
     return _opInflight;
   }

@@ -84,7 +84,7 @@
   var SB = 'https://rzbzdeipbtqkzjqdchqk.supabase.co';
   var ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ6YnpkZWlwYnRxa3pqcWRjaHFrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODA4NzYwMDQsImV4cCI6MjA5NjQ1MjAwNH0.MAlSdz_ugGUZoaU5st6dA_gb_x_IiUL0TXxH176kY9k';
   var FECHA = new URLSearchParams(location.search).get('fecha') || '';
-  var _lastTs = Date.now();
+  var _lastTs = 0;   // [M2] 0 = aún sin datos: al volver a visible se carga
   function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
   function color(p){ return p>=75?'#10b981':p>=50?'#fbbf24':p>=25?'#f97316':'#ef4444'; }
   function colorT(p){ return p>=75?'#6ee7b7':p>=50?'#fcd34d':p>=25?'#fdba74':'#fca5a5'; }
@@ -147,7 +147,7 @@
   document.addEventListener('visibilitychange', function(){ if(!document.hidden && Date.now()-_lastTs > 20000) cargar(); });
   function tick(){
     var s = Math.round((Date.now()-_lastTs)/1000);
-    document.getElementById('hace').textContent = s<5?'ahora':('hace '+s+'s');
+    document.getElementById('hace').textContent = !_lastTs?'…':(s<5?'ahora':('hace '+s+'s'));
   }
   // "Volver a warehouseMos" solo si corre dentro de la PWA instalada (standalone) → el usuario del sistema
   // puede salir del reporte sin cerrar la app; el usuario normal (navegador) no lo ve.

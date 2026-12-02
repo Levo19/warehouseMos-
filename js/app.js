@@ -4353,7 +4353,7 @@ const App = (() => {
     // que es render DIFF: solo se repintan las cards cuyo stock cambió, con flash sutil.
     // Money-safe: no recarga la app, no toca sheets abiertos, no pisa nada en edición.
     // [TANDA C] Antes: 700ms y TODOS los equipos bajaban las 6 RPC tras cada transacción de stock. Ahora: trailing
-    // throttle de 3s + jitter 0-1s (si ya hay uno agendado no se reinicia: sin inanición en ráfagas) y solo baja lo
+    // throttle de 1s + jitter 0-0.5s (si ya hay uno agendado no se reinicia: sin inanición en ráfagas) y solo baja lo
     // que la vista activa necesita y cuyo dominio de ops_meta cambió (offline.js, piso propio de 3s).
     let _stockRtT = null;
     window.__whVistaActiva = () => currentView;
@@ -4363,7 +4363,7 @@ const App = (() => {
       _stockRtT = setTimeout(() => {
         _stockRtT = null;
         try { OfflineManager.precargarOperacional(false, { auto: true }); } catch (_) {}
-      }, 3000 + Math.floor(Math.random() * 1000));
+      }, 1000 + Math.floor(Math.random() * 500));   // [M1] ~1-1.5s (piso de 3s + reintento agendado en offline.js)
     });
 
     // Escuchar refresh silencioso → actualizar vista activa sin flicker
@@ -15369,18 +15369,20 @@ const DespachoView = (() => {
   // [TANDA C] Guarda en vuelo: ráfagas (evento realtime + timer + acciones manuales + volver a primer plano) se
   // COALESCEN en una sola lectura en vuelo + UNA relectura posterior (fresca si alguna de las pedidas era forzada).
   // Los reintentos de carga inicial (_retry>0) pasan directo: ya son secuenciales.
-  let _pollEnVuelo = false, _pollRerun = null;
+  let _pollEnVuelo = false, _pollRerun = null, _pollDesde = 0;
   async function _pollPickups(_retry, _suave) {
+    // [B1] perro guardián: si una lectura quedó colgada >60s, se descarta la guarda y se sigue
+    if (_pollEnVuelo && Date.now() - _pollDesde > 60000) { _pollEnVuelo = false; _pollRerun = null; }
     if (!_retry && _pollEnVuelo) {
       _pollRerun = { suave: (_pollRerun ? _pollRerun.suave : true) && !!_suave };
       return;
     }
-    if (!_retry) _pollEnVuelo = true;
+    if (!_retry) { _pollEnVuelo = true; _pollDesde = Date.now(); }
     try { await _pollPickupsImpl(_retry, _suave); }
     finally {
       if (!_retry) {
         _pollEnVuelo = false;
-        if (_pollRerun) { const r = _pollRerun; _pollRerun = null; try { _pollPickups(0, r.suave); } catch (_) {} }
+        if (_pollRerun) { const r = _pollRerun; _pollRerun = null; try { const pr = _pollPickups(0, r.suave); if (pr && pr.catch) pr.catch(() => {}); } catch (_) {} }
       }
     }
   }
@@ -17528,7 +17530,7 @@ const DespachoView = (() => {
   function _lsStartPanelSync() {
     if (_lsPanelTimer) return;
     _lsRefrescarPanel();
-    _lsPanelTimer = setInterval(() => _lsRefrescarPanel(), 30000);   // [TANDA C] 15s→30s (+ dedup/cache 25s en API)
+    _lsPanelTimer = setInterval(() => _lsRefrescarPanel(), 15000);   // [TANDA C] 15s (como antes); el cache de API es <=15s
   }
   function _lsStopPanelSync() {
     if (_lsPanelTimer) { clearInterval(_lsPanelTimer); _lsPanelTimer = null; }

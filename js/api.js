@@ -1251,9 +1251,9 @@ const API = (() => {
     }
     if (action === 'getListasSombra') {
       // Listas DISPONIBLE/EN_USO + completadas de HOY (TZ Lima). Réplica fiel de getListasSombra (GAS).
-      // [TANDA C] Por _dedupRead: en vuelo compartida + cache 25s (no hay dominio en ops_meta para listas_sombra; ver
+      // [TANDA C] Por _dedupRead: en vuelo compartida + cache 14s (no hay dominio en ops_meta para listas_sombra; ver
       // docs/propuesta_1060_listas_sombra.sql). Una ESCRITURA propia vacía el cache (_invalidarLecturas) => lectura fresca.
-      const out = await _dedupRead('raw:listas_sombra', 25000, async () => {
+      const out = await _dedupRead('raw:listas_sombra', 14000, async () => {
         const o = await _sbRpcWH('leer_tabla_rls', { p_tabla: 'listas_sombra' });
         if (!o || o.ok === false) throw new Error((o && o.error) || 'listas error');
         return o;
