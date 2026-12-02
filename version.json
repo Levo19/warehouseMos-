@@ -1,1 +1,1 @@
-{"version":"2.13.610","build":"Almacenamiento: cada equipo informa 1 vez al día cuánto ocupa el navegador (panel MOS Equipos y almacenamiento). Sin cambios de uso."}
+{"version":"2.13.611","build":"Almacenamiento: copia de respaldo de la cola y del trabajo en curso en la base interna del navegador (IndexedDB); se recupera sola si el navegador pierde datos. Sin cambios de uso."}

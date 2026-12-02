@@ -239,6 +239,52 @@ const OfflineManager = (() => {
     keys.forEach(k => { const r = s.get(k); r.onsuccess = () => { if (r.result !== undefined) out[k] = r.result; if (--n === 0) set(out); }; });
   });
 
+  // ── [2.13.611 · FASE 3 almacenamiento] Espejo IDB de las colas críticas (js/espejo-cola.js) ─────────────────────
+  // wh_queue / pickup activo / carrito / lista sombra: cada escritura (entre o no en localStorage) y cada borrado se
+  // copia a IDB (store `kv`, clave `espejo:<clave>`) de forma asíncrona. Al arrancar (hidratar) se compara y, si el
+  // navegador borró localStorage, se restaura. localStorage sigue siendo la verdad; si IDB falla, todo como antes.
+  const _ESPEJO_CLAVES = ['wh_queue', 'wh_despacho_pickup_activo', 'wh_despacho_cart', 'wh_lista_sombra'];
+  let _espejo = null;
+  try {
+    if (typeof EspejoCola !== 'undefined' && typeof indexedDB !== 'undefined') {
+      _espejo = EspejoCola.crear({
+        claves: _ESPEJO_CLAVES,
+        timeoutMs: 2000,   // [B2] tope PROPIO del espejo (el catálogo conserva su plazo de 5 s)
+        // [M1] Trabajo en curso del operador: si localStorage está vacío NO se restaura a ciegas (una pestaña vieja pudo cerrarlo
+        // a propósito → resucitaría un pickup ya despachado). Se ofrece. wh_queue sí va directo (idempotente por localId).
+        confirmar: ['wh_despacho_pickup_activo', 'wh_despacho_cart', 'wh_lista_sombra'],
+        // [B1] Si encolar() corrió antes de terminar la restauración con localStorage perdido: se unen por localId, sin perder ítems.
+        fusionar: (k, cur, esp) => {
+          if (k !== KEYS.QUEUE) return null;
+          const a = _deserializar(cur), b = _deserializar(esp);
+          const ca = a && Array.isArray(a.data) ? a.data : [], cb = b && Array.isArray(b.data) ? b.data : null;
+          if (!cb) return null;
+          const ya = new Set(ca.map(i => i && i.localId));
+          return _serializar({ data: cb.filter(i => i && !ya.has(i.localId)).concat(ca), ts: Date.now() });
+        },
+        idb: { get: (k) => _idbGet('kv', k), put: (k, v) => _idbPut('kv', k, v) },
+        log: (...a) => { try { console.warn(...a); } catch (_) {} },
+        // Restaurar usa la MISMA ruta segura que el resto (desalojo + banner + reintento); wh_queue que no cupo se sirve de memoria
+        escribir: (k, raw) => {
+          const ok = escrituraSegura(k, raw);
+          if (!ok && k === KEYS.QUEUE) { try { const o = _deserializar(raw); if (o && o.data !== undefined) _memFallback.set(k, o.data); } catch (_) {} }
+          _invalidarParseCache(k);
+          return ok;
+        },
+        quitar: (k) => { quitarSeguro(k); },
+        alRestaurar: (lista) => {
+          try {
+            lista.forEach(x => _invalidarParseCache(x.clave));
+            const reales = lista.filter(x => !x.quitada && x.items !== 0);
+            if (reales.length) setTimeout(() => { try { if (typeof toast === 'function') toast('Se recuperó tu trabajo pendiente desde la copia de seguridad', 'info', 6000); } catch (_) {} }, 1500);
+          } catch (_) {}
+        }
+      });
+    }
+  } catch (_) { _espejo = null; }
+  // Único punto de paso de las escrituras críticas (guardar/_guardarLS, escrituraSegura, quitarSeguro, reintento). Nunca lanza.
+  function _espejoReg(key, raw, ok) { try { if (_espejo) _espejo.registrar(key, raw, ok); } catch (_) {} }
+
   // Aviso a otras pestañas (IDB no dispara el evento `storage`): releen la clave en su memoria.
   function _kvAvisar(key) { try { if (_kvBC) _kvBC.postMessage({ key }); } catch (_) {} }
 
@@ -286,6 +332,7 @@ const OfflineManager = (() => {
         };
       }
     } catch (_) {}
+    try { if (_espejoP) await _espejoP; } catch (_) {}   // [FASE 3] la cola restaurada se lee DESPUÉS del espejo (tope propio de 2 s)
     try { await _migrarFotosCola(); } catch (e) { console.warn('[Offline] migrar fotos de la cola:', e); }
     try { await _gcFotosHuerfanas(); } catch (_) {}
     // [QA M1] IDB respondió DESPUÉS del plazo: lo leído se aprovecha y la UI se repinta con ello.
@@ -301,8 +348,39 @@ const OfflineManager = (() => {
 
   // Lo llama el arranque (app.js) y ESPERA: antes del login y de las vistas los catálogos ya están en memoria.
   // Nunca rechaza ni cuelga: si IDB falla o tarda, devuelve false y la app sigue con localStorage como siempre.
+  // [FASE 3] Espejo → localStorage ANTES de cualquier lectura de cola (la migración de fotos y el drenado leen wh_queue).
+  // Nunca rechaza: tope propio de 3 s; si IDB falla, no se hace nada.
+  let _espejoP = null;
+  function _espejoHidratar() {
+    if (!_espejo) return Promise.resolve(null);
+    return _espejo.hidratar().then(r => { try { if (r && r.ofrecidas && r.ofrecidas.length) _espejoOfrecer(r.ofrecidas); } catch (_) {} return r; }).catch(() => null);
+  }
+  // [M1] Aviso discreto (DOM puro, sin diálogos nativos): el operador decide. Recuperar solo escribe claves que SIGUEN vacías.
+  function _espejoOfrecer(lista) {
+    if (typeof document === 'undefined') return;
+    const nombres = { wh_despacho_pickup_activo: 'un pickup en curso', wh_despacho_cart: 'un carrito de despacho', wh_lista_sombra: 'una lista sombra' };
+    const montar = () => {
+      if (document.getElementById('wh-espejo-oferta') || !document.body) return;
+      const d = document.createElement('div');
+      d.id = 'wh-espejo-oferta'; d.setAttribute('role', 'alertdialog');
+      d.style.cssText = 'position:fixed;left:8px;right:8px;bottom:12px;z-index:2147483646;background:#1e293b;color:#fff;border-radius:12px;padding:12px;font:600 14px/1.3 system-ui,sans-serif;box-shadow:0 4px 20px rgba(0,0,0,.5);display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+      const t = document.createElement('span'); t.style.flex = '1 1 200px';
+      t.textContent = 'Se encontró trabajo sin terminar (' + lista.map(x => nombres[x.clave] || x.clave).join(', ') + '). ¿Recuperarlo?';
+      const mk = (txt, bg) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = txt; b.style.cssText = 'border:0;border-radius:8px;padding:10px 14px;font:700 14px system-ui,sans-serif;color:#fff;background:' + bg; return b; };
+      const ok = mk('Recuperar', '#16a34a'), no = mk('Descartar', '#64748b');
+      ok.onclick = () => {
+        let n = 0;
+        lista.forEach(x => { try { if (localStorage.getItem(x.clave) === null && escrituraSegura(x.clave, x.valor)) n++; } catch (_) {} });
+        d.remove(); if (n) setTimeout(() => { try { location.reload(); } catch (_) {} }, 150);
+      };
+      no.onclick = () => { lista.forEach(x => { try { if (localStorage.getItem(x.clave) === null) quitarSeguro(x.clave); } catch (_) {} }); d.remove(); };
+      d.appendChild(t); d.appendChild(ok); d.appendChild(no); document.body.appendChild(d);
+    };
+    if (document.body) montar(); else document.addEventListener('DOMContentLoaded', montar, { once: true });
+  }
   function hidratar() {
     if (!_hidratando) {
+      _espejoP = _espejoHidratar();   // [B2] en paralelo al catálogo, con su propio tope; no consume el plazo de 5 s
       let t;
       const _avisoSinCatalogo = () => {
         try {
@@ -586,7 +664,7 @@ const OfflineManager = (() => {
       let ok = false;
       try { localStorage.setItem(k, p.raw); ok = true; } catch (_) {}
       if (!ok) { _liberarAjenosRegenerables(); try { localStorage.setItem(k, p.raw); ok = true; } catch (_) {} }
-      if (ok) _okEscrito(k);
+      if (ok) { _okEscrito(k); _espejoReg(k, p.raw, true); }
     }
   }
   function _marcarNoGuardado(key, raw, v) {
@@ -599,8 +677,9 @@ const OfflineManager = (() => {
   // Escritura segura (app.js). Nunca lanza. Misma ruta para guardar críticos fuera de guardar().
   function escrituraSegura(key, raw) {
     const v = _nuevaVersion(key);
-    if (_escrituraConDesalojo(key, raw, true)) { _okEscrito(key); return true; }
+    if (_escrituraConDesalojo(key, raw, true)) { _okEscrito(key); _espejoReg(key, raw, true); return true; }
     if (_esClaveCritica(key)) _marcarNoGuardado(key, raw, v);
+    _espejoReg(key, raw, false);   // [FASE 3] no entró en localStorage: vive en memoria + espejo
     return false;
   }
   // removeItem que además cancela cualquier reintento pendiente de esa clave (evita que reviva).
@@ -609,6 +688,7 @@ const OfflineManager = (() => {
     _limpiarPend(key);
     try { localStorage.removeItem(key); } catch (_) {}
     _limpiarCacheParseo(key);
+    _espejoReg(key, null, true);   // [FASE 3] borrado a propósito: el espejo lo sigue (no resucita)
   }
 
   // [2.13.609] Catálogos TIER1: memoria al instante + put asíncrono a IDB. Si el put falla, ese dato cae al flujo de
@@ -642,7 +722,8 @@ const OfflineManager = (() => {
     // MOS/ME) el cleanup desaloja caches TIER1 entre sí y wh_guias quedaba vacío → "no cargan las guías".
     _memFallback.set(key, data);
     const _vGuardar = _nuevaVersion(key);
-    try { localStorage.setItem(key, _serializar({ data, ts: Date.now() })); _okEscrito(key); }
+    const _rawIni = _serializar({ data, ts: Date.now() });
+    try { localStorage.setItem(key, _rawIni); _okEscrito(key); _espejoReg(key, _rawIni, true); }
     catch(e) {
       // [v2.13.98 BUG CRITICO FIX] Cleanup en 2 fases preserva trabajo en progreso.
       //
@@ -708,6 +789,7 @@ const OfflineManager = (() => {
           try {
             localStorage.setItem(key, _payloadFinal);
             _okEscrito(key);   // [QA H1] todo éxito cierra el pendiente de la clave
+            _espejoReg(key, _payloadFinal, true);
             return true;
           } catch(_) { return false; }
         };
@@ -762,13 +844,14 @@ const OfflineManager = (() => {
         console.warn('[Offline] localStorage IMPOSIBLE · omitido:', key);
         // [2.13.608] Clave crítica: banner rojo persistente + reintento cada 30 s (el dato sigue en _memFallback)
         if (_esClaveCritica(key)) _marcarNoGuardado(key, _payloadFinal, _vGuardar);
+        _espejoReg(key, _payloadFinal, false);   // [FASE 3]
         if (typeof window !== 'undefined' && !window._whStorageWarned) {
           window._whStorageWarned = true;
           setTimeout(() => {
             if (typeof toast === 'function') toast('⚠ Almacenamiento del navegador lleno. Cerrá y reabrí la PWA para limpiar.', 'error', 10000);
           }, 500);
         }
-      } else { console.warn('[Offline] localStorage error:', e); }
+      } else { console.warn('[Offline] localStorage error:', e); _espejoReg(key, _rawIni, false); }
     }
   }
 
