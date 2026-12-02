@@ -3453,6 +3453,9 @@ const Session = (() => {
               });
               const refAfter = window._espiaCliWH;
               if (!refAfter) return;
+              // [TANDA C] _espiaCliWHPost se TRAGA los errores (devuelve null / {ok:false}) y el catch de abajo nunca
+              // corría → el backoff no actuaba y se martillaba cada 700ms con la red/RPC caída. Se cuenta como fallo.
+              if (!r || r.ok === false) throw new Error(r ? String(r.error || 'espia_sync rechazado') : 'espia_sync sin respuesta');
               const d = r?.data;
               if (!d) return;
 
