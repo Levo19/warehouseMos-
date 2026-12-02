@@ -29,7 +29,7 @@ _fcmMsg.onBackgroundMessage(payload => {
   // Aviso visible → ya lo mostró el SDK. No hacer nada más.
 });
 
-const VERSION = '2.13.609';
+const VERSION = '2.13.612';
 const CACHE   = 'warehouse-v' + VERSION;
 // [egress] Cache dedicado de imágenes de Supabase Storage. Nombre que NO empieza con `warehouse-v` → el
 //   cleanup por prefijo del activate NO lo borra → las fotos sobreviven a los updates de la app y NO se
@@ -43,10 +43,14 @@ const LOCAL_ASSETS = [
   './reporte.html',
   './manifest.json',
   './version.json',
-  './js/app.js',
-  './js/api.js',
+  // [perf sueltos] app.js/api.js/offline.js con el MISMO ?v= que index.html (== VERSION: bumpear juntos). Antes se
+  // precacheaba './js/app.js' sin query y la pagina pide 'js/app.js?v=<version>' => el match exacto fallaba y solo
+  // el ignoreSearch del fallback lo salvaba. Los demas js llevan su propio ?v= en index.html: los precachea con la
+  // URL EXACTA _assetsVersionadosDe() (y su entrada sin query de abajo se descarta cuando aparece la versionada).
+  './js/app.js?v=' + VERSION,
+  './js/api.js?v=' + VERSION,
   './js/impresion-directa.js',
-  './js/offline.js',
+  './js/offline.js?v=' + VERSION,
   './js/scanner.js',
   './js/sounds.js',
   // [534] faltaban: sin ellos, un arranque sin red dejaba `Photos`/`Voice` inexistentes
@@ -66,17 +70,49 @@ const LOCAL_ASSETS = [
 // Cada asset cacheado dispara postMessage al cliente para mostrar
 // barra de progreso real en el banner de update. Un fallo individual
 // no aborta el install (Promise.allSettled mental).
+// [perf sueltos] Assets propios VERSIONADOS que pide index.html (<script src> / <link href> relativos con ?v=): se
+// precachean con la URL EXACTA (mismo query) y se descarta su gemela sin query de LOCAL_ASSETS. Si index.html no
+// baja (sin red), devuelve [] y el install sigue con la lista fija de siempre.
+async function _assetsVersionadosDe(pagina) {
+  try {
+    const res = await fetch(new Request(pagina, { cache: 'no-store' }));
+    if (!res || !res.ok) return [];
+    const html = await res.text();
+    const out = [];
+    const re = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*"([^"]+)"/gi;
+    let m;
+    while ((m = re.exec(html))) {
+      const u = m[1];
+      if (/^(?:[a-z]+:|\/\/|\/|#)/i.test(u) || u.indexOf('?v=') === -1) continue;   // solo relativos propios con ?v=
+      const rel = u.startsWith('./') ? u : './' + u;
+      if (out.indexOf(rel) === -1) out.push(rel);
+    }
+    return out;
+  } catch (_) { return []; }
+}
+// Ultimo recurso SIN RED: mismo path en NUESTRA cache aunque el ?v= difiera (solo cuando la red ya fallo).
+async function _matchMismoPath(req) {
+  try { const c = await caches.open(CACHE); return (await c.match(req, { ignoreSearch: true })) || null; } catch (_) { return null; }
+}
+
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    const total = LOCAL_ASSETS.length;
+    let lista = LOCAL_ASSETS.slice();
+    const desc = await _assetsVersionadosDe('./index.html');
+    for (const u of desc) {
+      const sinQ = u.split('?')[0];
+      lista = lista.filter(x => x !== sinQ);
+      if (lista.indexOf(u) === -1) lista.push(u);
+    }
+    const total = lista.length;
     let done = 0;
     async function _broadcast(payload) {
       const cs = await self.clients.matchAll({ includeUncontrolled: true, type: 'window' });
       cs.forEach(c => { try { c.postMessage(payload); } catch(_){} });
     }
     await _broadcast({ type: 'sw-install-progress', done: 0, total, version: VERSION });
-    for (const url of LOCAL_ASSETS) {
+    for (const url of lista) {
       try {
         await cache.add(new Request(url, { cache: 'no-store' }));
       } catch (err) {
@@ -179,13 +215,15 @@ self.addEventListener('fetch', e => {
           const clone = net.clone();
           caches.open(CACHE).then(c => c.put(e.request, clone)).catch(() => {});
         }
+        // [perf sueltos] Primero la URL EXACTA (el precache ya usa el mismo ?v= que index.html); el mismo path con
+        // otro ?v= (solo en nuestra cache) queda como ultimo recurso.
         // [534] ignoreSearch: index.html ahora pide js/app.js?v=2.13.585. Sin esto, el
         // fallback offline hacía MISS contra la entrada precacheada './js/app.js' (sin
         // query) y la app no levantaba sin red. Con ignoreSearch, el ?v= sirve para
         // reventar el caché HTTP del navegador sin romper el precache del SW.
-        return net || (await caches.match(e.request, { ignoreSearch: true })) || Response.error();
+        return net || (await caches.match(e.request)) || (await _matchMismoPath(e.request)) || Response.error();
       } catch (_) {
-        const cached = await caches.match(e.request, { ignoreSearch: true });
+        const cached = (await caches.match(e.request)) || (await _matchMismoPath(e.request));
         if (cached) return cached;
         if (e.request.destination === 'document') return (await caches.match('./index.html')) || Response.error();
         return Response.error();
