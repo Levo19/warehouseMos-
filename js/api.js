@@ -790,7 +790,11 @@ const API = (() => {
     _gd.cargado = (async () => {
       try {
         if (typeof OfflineManager === 'undefined' || !OfflineManager.idbKvGet) return;
-        const st = await OfflineManager.idbKvGet(_GD_IDB_KEY);
+        // [QA 1071] IDB puede colgarse sin resolver (Safari/iOS): tope 3 s → sin copia local = set completo.
+        const st = await Promise.race([
+          OfflineManager.idbKvGet(_GD_IDB_KEY),
+          new Promise(res => setTimeout(() => res(null), 3000))
+        ]);
         if (_gd.rows) return;   // una lectura ya llenó la memoria mientras tanto: gana la memoria
         if (st && st.v === _GD_ESQUEMA && Array.isArray(st.rows) && st.rows.length === st.total &&
             typeof st.hasta === 'string' && st.hasta && Number.isFinite(st.fullTs)) {

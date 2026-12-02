@@ -19,7 +19,9 @@ set local lock_timeout = '3s';
 
 -- ── 1. Columna + backfill (antes del trigger, para que el backfill no use clock_timestamp) ──
 alter table wh.guias add column if not exists actualizado timestamptz;
-update wh.guias set actualizado = coalesce(ultima_actividad, ocr_fecha_proceso, fecha, now()) where actualizado is null;
+-- [QA 1071] backfill = now(): si alguna vez se hace rollback y se re-aplica, todo equipo con copia IDB recibe
+-- TODAS las filas en su siguiente delta (no quedan updates del hueco con marca vieja). En la 1ª aplicación da igual.
+update wh.guias set actualizado = now() where actualizado is null;
 alter table wh.guias alter column actualizado set default now();
 alter table wh.guias alter column actualizado set not null;
 
