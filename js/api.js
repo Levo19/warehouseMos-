@@ -736,12 +736,134 @@ const API = (() => {
                        lotes_vencimiento: 'vencimientos', pickups: 'pickups' };
   // Tablas SIN trigger de bump y que crecen sin tope (1.1MB / 640KB): solo alimentan el kardex/motivos; TTL de tiempo.
   const _TABLA_TTL = { ajustes: 90000, auditorias: 90000 };
+  // [1071-guias-delta-ini]
+  // ── [SQL 1071 · WH 2.13.615] wh.guias por DELTA ───────────────────────────────────────────────────────────────────
+  // Antes: cada bump del dominio 'guias' (cualquier cambio en CUALQUIER guía) hacía que todos los equipos rebajaran
+  // la tabla completa (2,5k filas, 1,9 MB de JSON, ~110 veces/h entre 4 equipos) → la VM de la base entraba en swap.
+  // Ahora: el set completo baja UNA vez (wh.guias_desde_rls(null), mismo JSON que leer_tabla_rls) y se guarda en IDB
+  // (wh_idb, store kv, clave 'guias_delta'; NO es TIER1: no se hidrata al arrancar ni lo toca el cleanup por versión).
+  // Luego solo viajan las filas cambiadas desde la marca 'hasta' del servidor (+120 s de solape), las lápidas de las
+  // borradas y la POSICIÓN de cada fila cambiada en el orden id_guia del servidor: el cliente no ordena (la base usa
+  // collation ICU en-US, distinta del orden de JS), coloca cada fila en su posición y rellena los huecos con las que no
+  // cambiaron, que conservan su orden relativo. Resultado: el MISMO arreglo que leer_tabla_rls('guias'), en el mismo orden.
+  // Seguridad: si el delta no cuadra (total distinto, posiciones repetidas, huecos) → set completo. Set completo de
+  // todos modos 1 vez al día, si la marca tiene más de 7 días (DESDE_VIEJO) o si cambia el esquema. RPC ausente
+  // (1071 sin aplicar / rollback) o con error → leer_tabla_rls('guias') completo, exacto como antes.
+  const _GD_ESQUEMA = 1;                          // = 'esquema' que devuelve wh.guias_desde_rls
+  const _GD_IDB_KEY = 'guias_delta';
+  const _GD_COMPLETO_MS = 24 * 60 * 60 * 1000;    // resincronización completa de seguridad
+  const _GD_PERSIST_MS = 15000;                   // la copia en IDB se reescribe como mucho cada 15 s (la marca vieja
+                                                  //   solo hace que el próximo arranque pida un delta algo más largo)
+  const _gd = { rows: null, hasta: null, fullTs: 0, cargado: null, persistT: null };
+
+  // Fusión PURA (sin red ni estado). prev = filas en el orden del servidor; out = respuesta delta de guias_desde_rls.
+  // Devuelve el arreglo nuevo (prev NO se muta) o null si algo no cuadra (→ el llamador pide el set completo).
+  function _guiasFusionar(prev, out) {
+    if (!Array.isArray(prev) || !out || !Array.isArray(out.data) || !Array.isArray(out.pos) || !Array.isArray(out.borrados)) return null;
+    const total = Number(out.total);
+    if (!Number.isInteger(total) || total < 0 || out.pos.length !== out.data.length) return null;
+    const cambia = new Set();
+    for (let i = 0; i < out.data.length; i++) cambia.add(String(out.data[i] && out.data[i].id_guia));
+    for (let i = 0; i < out.borrados.length; i++) cambia.add(String(out.borrados[i]));
+    const res = new Array(total);
+    for (let i = 0; i < out.data.length; i++) {
+      const p = Number(out.pos[i]) - 1;   // row_number del servidor es 1-based
+      if (!Number.isInteger(p) || p < 0 || p >= total || res[p] !== undefined) return null;
+      res[p] = out.data[i];
+    }
+    // Las que no cambiaron llenan los huecos en su orden de siempre (el orden total por id_guia no cambia).
+    let j = 0;
+    for (let i = 0; i < prev.length; i++) {
+      const r = prev[i];
+      if (cambia.has(String(r && r.id_guia))) continue;
+      while (j < total && res[j] !== undefined) j++;
+      if (j >= total) return null;        // sobran filas: hubo un borrado sin lápida → no cuadra
+      res[j++] = r;
+    }
+    while (j < total && res[j] !== undefined) j++;
+    return j === total ? res : null;      // quedó un hueco: falta una fila → no cuadra
+  }
+
+  // Estado guardado en IDB (1 sola vez por carga de la app). Sin IDB o inválido → se arranca con set completo.
+  function _gdCargar() {
+    if (_gd.cargado) return _gd.cargado;
+    _gd.cargado = (async () => {
+      try {
+        if (typeof OfflineManager === 'undefined' || !OfflineManager.idbKvGet) return;
+        const st = await OfflineManager.idbKvGet(_GD_IDB_KEY);
+        if (_gd.rows) return;   // una lectura ya llenó la memoria mientras tanto: gana la memoria
+        if (st && st.v === _GD_ESQUEMA && Array.isArray(st.rows) && st.rows.length === st.total &&
+            typeof st.hasta === 'string' && st.hasta && Number.isFinite(st.fullTs)) {
+          _gd.rows = st.rows; _gd.hasta = st.hasta; _gd.fullTs = st.fullTs;
+        }
+      } catch (_) {}
+    })();
+    return _gd.cargado;
+  }
+  function _gdPersistir(ya) {
+    if (typeof OfflineManager === 'undefined' || !OfflineManager.idbKvPut) return;
+    const escribir = () => {
+      _gd.persistT = null;
+      if (!_gd.rows || !_gd.hasta) return;
+      // rows + hasta del MISMO momento: el par guardado siempre es consistente.
+      OfflineManager.idbKvPut(_GD_IDB_KEY, { v: _GD_ESQUEMA, hasta: _gd.hasta, total: _gd.rows.length, fullTs: _gd.fullTs, rows: _gd.rows })
+        .catch(() => {});
+    };
+    if (ya) { if (_gd.persistT) clearTimeout(_gd.persistT); escribir(); return; }
+    if (!_gd.persistT) _gd.persistT = setTimeout(escribir, _GD_PERSIST_MS);
+  }
+  async function _guiasLeerCompletoLegacy() {
+    const out = await _sbRpcWH('leer_tabla_rls', { p_tabla: 'guias' });
+    if (!out || out.ok === false) throw new Error((out && out.error) || 'leer_tabla error');
+    return Array.isArray(out.data) ? out.data : [];
+  }
+  async function _guiasLeerDelta() {
+    if (!_rpcNuevaDisponible('guias_desde_rls')) return _guiasLeerCompletoLegacy();
+    try {
+      await _gdCargar();
+      if (_gd.rows && _gd.hasta && (Date.now() - _gd.fullTs) < _GD_COMPLETO_MS) {
+        const out = await _sbRpcWH('guias_desde_rls', { p_desde: _gd.hasta });
+        if (out && out.ok === true && out.esquema === _GD_ESQUEMA && out.hasta) {
+          const filas = _guiasFusionar(_gd.rows, out);
+          if (filas) {
+            _gd.rows = filas; _gd.hasta = String(out.hasta);
+            _gdPersistir(false);
+            return filas;
+          }
+          try { console.warn('[guias_desde_rls] el delta no cuadra (total ' + out.total + '): se baja el set completo'); } catch (_) {}
+        }
+        // ok:false (DESDE_VIEJO…), esquema distinto o delta que no cuadra → set completo abajo.
+      }
+      const full = await _sbRpcWH('guias_desde_rls', { p_desde: null });
+      if (!full || full.ok !== true || !Array.isArray(full.data) || full.esquema !== _GD_ESQUEMA || !full.hasta) {
+        const e = new Error((full && full.error) || 'guias_desde_rls: respuesta completa inválida');
+        e.permanente = true;
+        throw e;
+      }
+      _gd.rows = full.data; _gd.hasta = String(full.hasta); _gd.fullTs = Date.now();
+      _gdPersistir(true);
+      return full.data;
+    } catch (e) {
+      // Fallo PASAJERO (sin red, timeout, 5xx, 408/429): se lanza igual que lo hacía leer_tabla_rls — NO se agrega una
+      // lectura completa de 1,9 MB justo cuando la base está cargada; los llamadores ya tienen su respaldo.
+      if (e && e.status !== 404 && !e.permanente) throw e;
+      // 404 → ausente 10 min (_rpcNuevaFallo). Otro rechazo definitivo (4xx / respuesta inválida) también: no pagar
+      // delta + completo en cada poll. Esta vez → leer_tabla_rls completo, como antes.
+      _rpcNuevaFallo('guias_desde_rls', e);
+      _rpcNuevaAusente['guias_desde_rls'] = Date.now();
+      return _guiasLeerCompletoLegacy();
+    }
+  }
+  // [1071-guias-delta-fin]
+
   // Lectura CRUDA (filas wh.*) con dedup + cache versionado. Compartida por el lector mapeado y los que usan filas crudas.
+  // [1071] 'guias' pasa por el delta (_guiasLeerDelta): mismo arreglo, mismo orden, sin rebajar la tabla completa.
   function _sbLeerTablaRawWH(tabla, force) {
     const key = 'raw:' + tabla;
     const dom = _TABLA_DOM[tabla];
     if (force) { try { _readCache.delete(key); } catch (_) {} }
     return _dedupRead(key, _TABLA_TTL[tabla] || 4000, async () => {
+      if (tabla === 'guias') return _guiasLeerDelta();
       const out = await _sbRpcWH('leer_tabla_rls', { p_tabla: tabla });
       if (!out || out.ok === false) throw new Error((out && out.error) || 'leer_tabla error');
       return Array.isArray(out.data) ? out.data : [];

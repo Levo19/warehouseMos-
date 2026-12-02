@@ -400,6 +400,12 @@ const OfflineManager = (() => {
     return _hidratando;
   }
 
+  // [1071] Acceso directo al store `kv` de wh_idb para cachés GRANDES que no son TIER1 (no se hidratan a memoria ni
+  // los borra el cleanup por versión): hoy solo las guías por delta de api.js (clave 'guias_delta'). Rechazan si IDB
+  // no está disponible → el llamador sigue sin copia local (set completo por carga, como antes).
+  function idbKvGet(k) { return _idbGet('kv', k); }
+  function idbKvPut(k, v) { return _idbPut('kv', k, v); }
+
   // Borra claves TIER1 de IDB y de memoria (cleanup por cambio de versión).
   async function _idbBorrarClaves(keys) {
     keys.forEach(k => { _kvMem.delete(k); _memFallback.delete(k); _invalidarParseCache(k); });
@@ -2269,6 +2275,7 @@ const OfflineManager = (() => {
   return {
     precargar, sincronizar, encolar, getQueue,
     hidratar, fotoBlobGuardar, fotoBlobLeer, fotoBlobBorrar, fotoBlobCuarentena,   // [2.13.609 · FASE 1 almacenamiento]
+    idbKvGet, idbKvPut,   // [1071] guías por delta (api.js)
     _liberarAjenosRegenerables, escrituraSegura, quitarSeguro,
     validarPinLocal, onStatusChange,
     _guardarPersonalConPin,
