@@ -842,7 +842,7 @@ const API = (() => {
   async function _sbDescargarMaestrosDelta(desdeTs) {
     const out = await _sbRpcWH('catalogo_wh_delta', { p: { desde: desdeTs } }, 'mos', 25000);
     if (!out || out.ok === false) throw new Error((out && out.error) || 'catalogo_delta error');
-    return { ok: true, delta: true, server_ts: out.server_ts || null, productos_cambiados: out.productos_cambiados || 0, data: {
+    return { ok: true, delta: true, eliminados: Array.isArray(out.eliminados) ? out.eliminados : undefined, server_ts: out.server_ts || null, productos_cambiados: out.productos_cambiados || 0, data: {
       productos:     _mapCat('productos',     out.productos),   // SOLO los cambiados
       equivalencias: _mapCat('equivalencias', out.equivalencias),
       proveedores:   _mapCat('proveedores',   out.proveedores),

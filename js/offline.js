@@ -26,8 +26,14 @@ const OfflineManager = (() => {
     PN:           'wh_pn',
     ENVASADOS:    'wh_envasados',
     CAT_VERSION:  'wh_cat_version',       // [poller] baseline de mos.catalogo_version visto por este equipo
-    CAT_SYNC_TS:  'wh_cat_sync_ts'        // [delta] server_ts del último catálogo bajado (punto de corte del delta)
+    CAT_SYNC_TS:  'wh_cat_sync_ts',       // [delta] server_ts del último catálogo bajado (punto de corte del delta)
+    CAT_FULL_TS:  'wh_cat_full_ts',       // [TANDA C] hora (ms) de la última descarga COMPLETA del catálogo (resync diario)
+    CAT_SCHEMA:   'wh_cat_schema'         // [TANDA C] versión del esquema de la caché de catálogo (si cambia, se baja completo)
   };
+  // [TANDA C] Subir este valor cuando cambie el mapeo de productos (_CAT_SPECS_LEC) o su forma en la caché: el próximo
+  // arranque descarta la caché de catálogo y baja completo UNA vez. Mientras no cambie, un deploy NO borra el catálogo.
+  const CAT_SCHEMA_VER = '1';
+  const CAT_FULL_MAX_MS = 24 * 3600 * 1000;   // red de seguridad: borrados que el delta no avisa se corrigen con 1 completa/día
 
   // ── Estado ────────────────────────────────────────────────
   let _syncing       = false;
@@ -37,6 +43,7 @@ const OfflineManager = (() => {
   let _lastOpTs      = 0;      // timestamp de la última llamada a precargarOperacional
   const OP_MIN_MS    = 15000;  // mínimo 15s entre llamadas operacionales
   let _masterInflight = null;  // [perf] promesa en vuelo → callers concurrentes la REUSAN (no dispara N fetch)
+  let _lastMasterOkTs = 0;     // [TANDA C] última precarga de maestros EXITOSA
   let _lastMasterTs  = 0;      // timestamp de la última llamada (que SÍ ejecutó) a precargar
   const MASTER_MIN_MS = 60000; // maestros: mínimo 60s entre refresh background (cambian poco)
   // [v2.13.236 perf] Piso DURO que incluso forzar=true respeta. Mata la "ráfaga" de
@@ -129,11 +136,17 @@ const OfflineManager = (() => {
         // nuevo de despacho quede protegido automáticamente sin tener que acordarse de agregarlo aquí.
         // [2.13.603] wh_lote_auto = adhesivos pendientes de envasados en cola: es estado ligado a wh_queue, no cache.
         // [2.13.604] wh_env_deshacer = ↺ Deshacer de envasados encolados pendientes de anular: también ligado a wh_queue.
+        // [TANDA C] La caché de CATÁLOGO (productos + equivalencias + su corte/versión/firma) tampoco se borra en un deploy:
+        // antes cada deploy hacía que TODOS los equipos bajaran ~1.9MB a la vez. Ahora arrancan de la caché + delta
+        // (catalogo_wh_delta). Si cambió el esquema (CAT_SCHEMA_VER) se descarta y baja completo una vez.
+        const _schemaOk = localStorage.getItem('wh_cat_schema') === CAT_SCHEMA_VER;
         const PRESERVAR = /^(wh_sesion|wh_device_id|wh_app_version|wh_audio_ok|wh_perms_done_v.*|wh_personal|wh_admin_cache|wh_queue|wh_gas_url|wh_despacho_.*|wh_lista_sombra|wh_lote_auto|wh_env_deshacer)$/;
+        const PRESERVAR_CAT = /^(wh_productos|wh_equivalencias|wh_cat_sync_ts|wh_cat_version|wh_cat_full_ts|wh_cat_schema|wh_master_sig)$/;
         let borrados = 0;
         Object.keys(localStorage).forEach(k => {
           if (!k.startsWith('wh_')) return;
           if (PRESERVAR.test(k)) return;
+          if (_schemaOk && PRESERVAR_CAT.test(k)) return;
           localStorage.removeItem(k);
           borrados++;
         });
@@ -430,6 +443,38 @@ const OfflineManager = (() => {
     if (label) changed.push(label);
   }
 
+  // [TANDA C] Maestros por DELTA: devuelve el mismo shape que descargarMaestros (productos = caché + cambiados)
+  // o null si no corresponde (sin caché/corte, esquema distinto, resync diario vencido, API sin delta, error).
+  async function _maestrosPorDelta() {
+    if (typeof API === 'undefined' || typeof API.descargarMaestrosDelta !== 'function') return null;
+    let desdeTs = null, schema = null, fullTs = 0;
+    try {
+      desdeTs = localStorage.getItem(KEYS.CAT_SYNC_TS);
+      schema  = localStorage.getItem(KEYS.CAT_SCHEMA);
+      fullTs  = Number(localStorage.getItem(KEYS.CAT_FULL_TS)) || 0;
+    } catch (_) { return null; }
+    const cache = cargar(KEYS.PRODUCTOS);
+    if (!desdeTs || !Array.isArray(cache) || !cache.length) return null;
+    if (schema !== CAT_SCHEMA_VER) return null;                        // esquema nuevo/desconocido => completo
+    if (!fullTs || Date.now() - fullTs > CAT_FULL_MAX_MS) return null; // resync completo diario
+    const delta = await API.descargarMaestrosDelta(desdeTs);
+    if (!delta || !delta.ok) return null;
+    const d = delta.data || {};
+    const idx = {};
+    const merged = cache.slice();
+    for (let i = 0; i < merged.length; i++) { const id = merged[i] && merged[i].idProducto; if (id != null) idx[id] = i; }
+    (d.productos || []).forEach(p => {
+      const id = p && p.idProducto;
+      if (id != null && idx[id] != null) merged[idx[id]] = p; else merged.push(p);
+    });
+    const elim = Array.isArray(delta.eliminados) && delta.eliminados.length ? new Set(delta.eliminados) : null;
+    const productos = elim ? merged.filter(p => !(p && elim.has(p.idProducto))) : merged;
+    return { ok: true, delta: true, server_ts: delta.server_ts || null, data: {
+      productos, equivalencias: d.equivalencias, proveedores: d.proveedores,
+      personal: d.personal, impresoras: d.impresoras, zonas: d.zonas
+    } };
+  }
+
   // forzar: false = refresh background (throttle 60s) · true = forzado (respeta piso
   // duro de 8s, mata ráfagas) · 'manual' = sync explícito del usuario (ignora todo piso).
   async function precargar(forzar = false) {
@@ -446,6 +491,9 @@ const OfflineManager = (() => {
     } else if (ahora - _lastMasterTs < MASTER_MIN_MS) {
       return; // refresh background normal: throttle generoso (maestros cambian poco)
     }
+    // [TANDA C] Una sola precarga de maestros por arranque: si hubo una exitosa hace <60s (boot + login + welcome),
+    // las siguientes forzadas se saltan (el sync 'manual' del usuario sigue ignorando todo piso).
+    if (forzar !== 'manual' && ahora - _lastMasterOkTs < 60000 && (cargar(KEYS.PRODUCTOS) || []).length) return;
     _lastMasterTs  = ahora;
     _masterInflight = (async () => {
     try {
@@ -459,7 +507,18 @@ const OfflineManager = (() => {
       // mint → antes degradaba a GAS (3 GETs a la Hoja stale); ahora reintenta DIRECTO
       // (ver _retryMaestros abajo) y mientras tanto sirve el cache local.
       const [maestros, stock, config] = await Promise.all([
-        (typeof API !== 'undefined' && API.descargarMaestros) ? API.descargarMaestros().catch(() => null) : null,
+        // [TANDA C] Con caché + corte guardado baja SOLO el delta (KB) y lo fusiona; sin caché, esquema viejo, resync
+        // diario, sync manual o cualquier fallo del delta => descarga completa como siempre.
+        (async () => {
+          let m = null;
+          if (forzar !== 'manual') { try { m = await _maestrosPorDelta(); } catch (_) { m = null; } }
+          if (m) return m;
+          const full = (typeof API !== 'undefined' && API.descargarMaestros) ? await API.descargarMaestros().catch(() => null) : null;
+          if (full && full.ok) {
+            try { localStorage.setItem(KEYS.CAT_FULL_TS, String(Date.now())); localStorage.setItem(KEYS.CAT_SCHEMA, CAT_SCHEMA_VER); } catch (_) {}
+          }
+          return full;
+        })(),
         (typeof API !== 'undefined' && API.getStock)          ? API.getStock().catch(() => null)          : null,
         (typeof API !== 'undefined' && API.getConfig)         ? API.getConfig().catch(() => null)         : null
       ]);
@@ -487,6 +546,7 @@ const OfflineManager = (() => {
         // [534] Bajó bien → resetear el backoff. Sin esto el contador solo subía y, tras
         // una racha de fallos, un equipo YA recuperado seguía esperando 60s entre refrescos.
         _retryMaestrosN = 0;
+        _lastMasterOkTs = Date.now();
         if (_retryMaestrosTid) { clearTimeout(_retryMaestrosTid); _retryMaestrosTid = null; }
       } else {
         // [CERO-GAS 2026-07-19] El directo no respondió (boot frío: carrera del mint / red).
@@ -581,12 +641,12 @@ const OfflineManager = (() => {
   //
   // Ahora: backoff que NO se rinde (6s,12s,18s,30s,60s… tope 60s) y, si tras 3 fallos
   // seguidos seguimos sin catálogo, aviso VISIBLE y accionable al operador.
-  const _RETRY_MAX_MS = 60000;
+  const _RETRY_MAX_MS = 300000;   // [TANDA C] tope 60s -> 5min (con delta + caché cada reintento es barato; sin red/edge caída no martillar)
   let _retryMaestrosTid = null;
   function _retryMaestros() {
     if (_retryMaestrosTid) return;                 // ya hay uno agendado → no apilar
     _retryMaestrosN++;
-    const espera = Math.min(6000 * _retryMaestrosN, _RETRY_MAX_MS);
+    const espera = Math.min(6000 * Math.pow(2, Math.min(_retryMaestrosN - 1, 8)), _RETRY_MAX_MS);   // 6s,12s,24s,48s,96s,192s,5min
 
     if (_retryMaestrosN === 3) {
       // ¿Es degradación (hay cache viejo) o apagón total (no hay nada que mostrar)?
