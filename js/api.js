@@ -2613,6 +2613,32 @@ const API = (() => {
   // [CERO-GAS 2026-07-19] _doFetchWithRetry ELIMINADO — no queda transporte a GAS en este módulo.
 
   // POST: si offline → encolar offline. GAS LockService maneja la serialización.
+  // [2.13.608 · FASE 0 almacenamiento] Una foto encolada offline vive en wh_queue (localStorage compartido ~5 MB).
+  // Los callers ya comprimen a 1280 px q0.72; red de seguridad: si lo que se va a encolar pesa > 400 KB,
+  // se recomprime (1280 q0.72, luego 1024 q0.6). Si no se puede decodificar, se encola tal cual (nunca se pierde).
+  const _FOTO_ENCOLAR_MAX = 400 * 1024;
+  async function _fotoLivianaParaCola(params) {
+    try {
+      const b64 = params && params.fotoBase64;
+      if (!b64 || typeof b64 !== 'string' || b64.length <= _FOTO_ENCOLAR_MAX) return params;
+      const img = new Image();
+      img.src = 'data:' + (params.mimeType || 'image/jpeg') + ';base64,' + b64;
+      if (img.decode) await img.decode(); else await new Promise((ok, ko) => { img.onload = ok; img.onerror = ko; });
+      let mejor = b64;
+      for (const [max, q] of [[1280, 0.72], [1024, 0.6]]) {
+        let w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+        if (!w || !h) break;
+        if (w > max || h > max) { if (w >= h) { h = Math.round(h * max / w); w = max; } else { w = Math.round(w * max / h); h = max; } }
+        const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        const out = (cv.toDataURL('image/jpeg', q).split(',')[1] || '');
+        if (out.length >= 500 && out.length < mejor.length) mejor = out;
+        if (mejor.length <= _FOTO_ENCOLAR_MAX) break;
+      }
+      return mejor === b64 ? params : { ...params, fotoBase64: mejor, mimeType: 'image/jpeg' };
+    } catch (_) { return params; }
+  }
+
   async function post(params) {
     const idSesion = window.WH_CONFIG?.idSesion;
     if (idSesion && !params.idSesion) params = { ...params, idSesion };
@@ -2689,7 +2715,7 @@ const API = (() => {
         // localId → la RPC dedupea), aunque la fase de escritura directa se apague (rollback,
         // limpieza de localStorage, cambio de dispositivo) antes de que la cola se vacíe.
         // Si fuera a GAS, GAS no tiene ese localId en su SYNC_LOG → lo ejecutaría → DOBLE STOCK.
-        const localId = OfflineManager.encolar(params.action, { ...params, _viaDirecta: true });
+        const localId = OfflineManager.encolar(params.action, { ...(await _fotoLivianaParaCola(params)), _viaDirecta: true });
         return { ok: true, offline: true, localId, data: { idLocal: localId } };
       }
       // (si llegamos acá, _postDirecto devolvió null → seguir abajo)
@@ -2714,8 +2740,9 @@ const API = (() => {
     if (!navigator.onLine && !_WH_NO_GAS.has(params.action)) {
       if (params.action === 'crearLoteAdhesivo') return _loteAdhesivoSinConexion();
       if (params._fromQueue) return { ok: false, error: 'sin-conexion', _retry: true };
+      const _pOff = await _fotoLivianaParaCola(params);
       const _selladoOff = (_whEscrituraDirecta() || _whImpresionDirecta() || _whLoteAdhesivoDirecto())
-        ? { ...params, _viaDirecta: true } : params;
+        ? { ..._pOff, _viaDirecta: true } : _pOff;
       const localIdOff = OfflineManager.encolar(params.action, _selladoOff);
       return { ok: true, offline: true, localId: localIdOff, data: { idLocal: localIdOff } };
     }
@@ -2738,8 +2765,9 @@ const API = (() => {
       // corte de GAS (quedaban 'error' eternos con el operador creyendo que se guardó). Con el sello,
       // el replay va SIEMPRE por API._postCola → _postDirecto (idempotente por el id del localId).
       // Acciones no cableadas quedan 'error' visibles en cola — jamás van a GAS.
+      const _pOn = await _fotoLivianaParaCola(params);
       const _sellado = (_whEscrituraDirecta() || _whImpresionDirecta() || _whLoteAdhesivoDirecto())
-        ? { ...params, _viaDirecta: true } : params;
+        ? { ..._pOn, _viaDirecta: true } : _pOn;
       const localId = OfflineManager.encolar(params.action, _sellado);
       return { ok: true, offline: true, localId, data: { idLocal: localId } };
     }
