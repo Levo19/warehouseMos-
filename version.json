@@ -1,1 +1,1 @@
-{"version":"2.13.615","build":"Guías: cada equipo baja la lista completa una sola vez y luego solo las guías que cambiaron (SQL 1071). Se siguen viendo todas las guías, igual que antes. Sin cambios de uso."}
+{"version":"2.13.616","build":"Fotos: las listas usan una miniatura propia creada al subir, ya no el transformador de imágenes. Sin cambios de uso."}

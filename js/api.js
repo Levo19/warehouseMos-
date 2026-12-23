@@ -216,11 +216,41 @@ const API = (() => {
   }
 
   // [PASO 5 · B5] Subir foto a Supabase Storage (bucket wh-fotos) en MÁXIMA calidad. path: <tipo>/<id>/<único>.
-  // Devuelve {url} (original, full quality) + {preview} (render on-the-fly liviano para listas) + {path}.
+  // Devuelve {url} (original, full quality) + {preview} (= url; la miniatura de listas la resuelve Photos.thumb) + {path}.
   // [v2.13.540] `bucket` opcional (default 'wh-fotos'). La foto del CATÁLOGO va a 'producto-fotos' — el MISMO
   // bucket/carpeta que usa MOS — para que la foto se vea igual en MOS/ME/MosGo/WH sin duplicar backends.
   // [2.13.609] Marca "hubo 401/403 en esta operación" (la leen post()/la cola para el tope de 48 h / 50 intentos).
   let _permisoDenegadoTs = 0;
+  // [sin-transform] Miniatura hecha en el NAVEGADOR y subida al lado del original (<ruta>.mini), en vez de
+  // pedirla al transformador de Supabase (se cobra por imagen). 200px lado mayor, WebP (JPEG donde el navegador no lo genera): cubre las listas.
+  // Es "mejor esfuerzo": no se espera y nunca hace fallar la subida; si falta, la vista usa el original.
+  async function _subirMiniatura(bucket, path, bin, mime, token) {
+    try {
+      const src = URL.createObjectURL(new Blob([bin], { type: mime || 'image/jpeg' }));
+      let blob;
+      try {
+        const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+        const w0 = img.naturalWidth, h0 = img.naturalHeight;
+        if (!w0 || !h0) return;
+        const esc = Math.min(1, 200 / Math.max(w0, h0));
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(w0 * esc)); cv.height = Math.max(1, Math.round(h0 * esc));
+        const ctx = cv.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(img, 0, 0, cv.width, cv.height);
+        const aBlob = t => new Promise(r => cv.toBlob(r, t, 0.6));
+        blob = await aBlob('image/webp');
+        if (!blob || blob.type !== 'image/webp') blob = await aBlob('image/jpeg');   // Safari devuelve PNG
+      } finally { URL.revokeObjectURL(src); }
+      if (!blob) return;
+      await _whFetchTimeout(`${_SB_URL}/storage/v1/object/${bucket}/${path}.mini`, {
+        method: 'POST',
+        headers: { 'apikey': _SB_ANON, 'Authorization': 'Bearer ' + token, 'Content-Type': blob.type, 'cache-control': 'public, max-age=31536000, immutable' },
+        body: blob
+      }, 20000);
+    } catch (_) { /* sin miniatura: la vista cae al original */ }
+  }
+
   async function _subirFotoStorage(tipo, id, base64, mime, nombreSeed, bucket) {
     const bkt = bucket || 'wh-fotos';
     const token = await _mintTokenWH();
@@ -242,7 +272,7 @@ const API = (() => {
     const _urlObj = () => ({
       ok: true, path,
       url:     `${_SB_URL}/storage/v1/object/public/${bkt}/${path}`,                          // original (ver detalle/zoom)
-      preview: `${_SB_URL}/storage/v1/render/image/public/${bkt}/${path}?width=800&quality=72` // liviano (listas)
+      preview: `${_SB_URL}/storage/v1/object/public/${bkt}/${path}`
     });
     // [v2.13.503] Sube con VERIFICACIÓN. Bug real: un "409 Duplicate" se tomaba como éxito SIN comprobar que el
     // objeto exista → si el 409 era espurio (o el objeto nunca llegó a persistir) se guardaba una URL ROTA
@@ -255,7 +285,7 @@ const API = (() => {
         headers: { 'apikey': _SB_ANON, 'Authorization': 'Bearer ' + token, 'Content-Type': mime || 'image/jpeg' },
         body: bin
       }, 30000);   // 30s — fotos de alta resolución pesan
-      if (res.ok) return _urlObj();
+      if (res.ok) { _subirMiniatura(bkt, path, bin, mime, token); return _urlObj(); }
       // El "status" REAL viene en el CUERPO JSON (Storage envuelve casi todo como HTTP 400). Leerlo para decidir.
       const body = await res.json().catch(() => null);
       const bodyCode = parseInt((body && body.statusCode), 10) || res.status;
@@ -263,7 +293,7 @@ const API = (() => {
         // ¿el objeto REALMENTE existe? HEAD al público (bucket público, sin auth). Solo así damos por buena la URL.
         let existe = false;
         try { const h = await _whFetchTimeout(`${_SB_URL}/storage/v1/object/public/${bkt}/${path}`, { method: 'HEAD' }, 8000); existe = h.ok; } catch(_) { existe = false; }
-        if (existe) return _urlObj();
+        if (existe) { _subirMiniatura(bkt, path, bin, mime, token); return _urlObj(); }
         if (intento === 1) continue;   // 409 espurio (objeto ausente) → reintentar la subida una vez
         throw new Error('storage 409 sin objeto tras reintento');   // transitorio → el caller no guarda URL rota
       }
@@ -1968,6 +1998,10 @@ const API = (() => {
       const path = ref.replace(/^.*wh-fotos\//, '').replace(/^https?:\/\/[^/]+\/storage\/v1\/object\/(public\/)?wh-fotos\//, '');
       try {
         const token = await _mintTokenWH();
+        // [sin-transform] la miniatura se borra junto con su original (mejor esfuerzo).
+        _whFetchTimeout(`${_SB_URL}/storage/v1/object/wh-fotos/${path.split('?')[0]}.mini`, {
+          method: 'DELETE', headers: { 'apikey': _SB_ANON, 'Authorization': 'Bearer ' + token }
+        }, 8000).catch(() => {});
         const res = await _whFetchTimeout(`${_SB_URL}/storage/v1/object/wh-fotos/${path}`, {
           method: 'DELETE', headers: { 'apikey': _SB_ANON, 'Authorization': 'Bearer ' + token }
         }, 12000);

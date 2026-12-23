@@ -1274,7 +1274,7 @@ async function _cargarPNAprobados() {
     const dias = fechaApr ? Math.floor((Date.now() - fechaApr.getTime()) / 86400000) : 0;
     const whenTxt = dias === 0 ? 'Hoy' : dias === 1 ? 'Ayer' : `hace ${dias}d`;
     const recientCls = dias === 0 ? ' recent' : '';
-    // [540] miniatura por render/image: esta tira se pinta EN EL ARRANQUE y aquí viven
+    // [540 · sin-transform] miniatura propia (.mini): esta tira se pinta EN EL ARRANQUE y aquí viven
     // las fotos crudas de cámara (hay dos de ~6MB). El original queda para el lightbox.
     const fotoHtml = p.foto
       ? `<img src="${escHtml((window.Photos && Photos.thumb) ? Photos.thumb(p.foto, 200) : p.foto)}" loading="lazy" decoding="async" alt="">`
@@ -21619,8 +21619,8 @@ const ProductosView = (() => {
   // La foto vive en mos.productos.foto_url y viaja YA en el delta del catálogo
   // (mos.catalogo_wh_delta devuelve to_jsonb(productos) completo; api.js la mapea
   // foto_url→fotoUrl). No hubo que tocar la RPC.
-  // Las URLs de Supabase Storage se sirven por el transformador `render/image`:
-  // una card pide 128px (~6-12KB) en vez del original (que hoy promedia 3MB).
+  // [sin-transform] Las listas piden la miniatura propia (<ruta>.mini, ~5KB); detalle y
+  // lightbox usan el original. Ver Photos.thumb.
   // ═══════════════════════════════════════════════════════════════════════
   // La regla de reescritura vive UNA sola vez, en Photos.thumb (photos.js). Acá solo se
   // delega; el fallback devuelve el original si photos.js no cargó (nunca deja hueco).
@@ -23758,7 +23758,7 @@ const ProductosView = (() => {
   // veces al día para confirmar el producto al vuelo, así que manda la VELOCIDAD:
   //   · Se pinta PRIMERO la miniatura que la card ya tiene decodificada (currentSrc,
   //     0 bytes de red) escalada a pantalla → la foto está visible en el mismo frame.
-  //   · En paralelo precarga render/image?width=800 en un Image() suelto y recién
+  //   · En paralelo precarga el original en un Image() suelto y recién
   //     cuando ESE terminó de decodificar cambia el src → swap sin parpadeo.
   //   · Entrada de 120-130ms (fade+scale corto). Cierre inmediato: velo, ✕ o ESC.
   // Es un visor PROPIO, no Photos.lightbox (ese es el de guías/preingresos, con ruleta

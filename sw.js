@@ -29,7 +29,7 @@ _fcmMsg.onBackgroundMessage(payload => {
   // Aviso visible → ya lo mostró el SDK. No hacer nada más.
 });
 
-const VERSION = '2.13.615';
+const VERSION = '2.13.616';
 const CACHE   = 'warehouse-v' + VERSION;
 // [egress] Cache dedicado de imágenes de Supabase Storage. Nombre que NO empieza con `warehouse-v` → el
 //   cleanup por prefijo del activate NO lo borra → las fotos sobreviven a los updates de la app y NO se
@@ -151,6 +151,11 @@ self.addEventListener('activate', e => {
       .then(keys => Promise.all(
         keys.filter(k => k.startsWith(_CACHE_PREFIX) && k !== CACHE).map(k => caches.delete(k))
       ))
+      // [sin-transform] soltar las entradas del transformador que ya nadie pide (el resto de IMG_CACHE se conserva:
+      // renombrarlo obligaría a re-descargar todas las fotos).
+      .then(() => caches.open(IMG_CACHE))
+      .then(c => c.keys().then(rs => Promise.all(rs.filter(r => r.url.includes('/storage/v1/render/image/')).map(r => c.delete(r)))))
+      .catch(() => {})
       .then(() => self.clients.claim())
   );
 });
@@ -170,8 +175,12 @@ self.addEventListener('fetch', e => {
         const cache = await caches.open(IMG_CACHE);
         const hit = await cache.match(e.request);
         if (hit) return hit;
-        const res = await fetch(e.request);
-        try { if (res && (res.status === 200 || res.status === 0)) cache.put(e.request, res.clone()).catch(() => {}); } catch (_) {}
+        // [sin-transform] se pide con CORS (el depósito es público) para ver el status REAL: una respuesta opaca
+        // oculta un 404 de miniatura, quedaba cacheada para siempre y además infla la cuota. Si CORS falla, como antes.
+        let res;
+        try { res = await fetch(e.request.url, { mode: 'cors', credentials: 'omit' }); }
+        catch (_) { res = await fetch(e.request); }
+        try { if (res && (res.status === 200 || (res.status === 0 && !url.pathname.endsWith('.mini')))) cache.put(e.request, res.clone()).catch(() => {}); } catch (_) {}
         return res;
       } catch (_) {
         try { const c = await caches.open(IMG_CACHE); const h = await c.match(e.request); if (h) return h; } catch (_) {}
